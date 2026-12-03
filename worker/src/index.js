@@ -23,6 +23,13 @@ const GTFS_PATHS = [
 const REALTIME_PATH = /^\/realtime\/legacy(?:\/(?:tripupdates|vehiclelocations|servicealerts))?\/?$/;
 const QUERY_KEY = /^(?:filter\[[a-z_]+\]|page\[(?:limit|offset)\]|include_filtered_routes)$/;
 
+function gtfsKeys(env) {
+  return [env.AT_GTFS_KEY, env.AT_GTFS_KEY_SECONDARY,
+    env.AT_GTFS_KEY_BACKUP_PRIMARY, env.AT_GTFS_KEY_BACKUP_SECONDARY]
+    .map(key => String(key || '').trim())
+    .filter((key, index, keys) => key && keys.indexOf(key) === index);
+}
+
 function originAllowed(origin) {
   return !origin
     || origin === GITHUB_PAGES_ORIGIN
@@ -65,7 +72,7 @@ function routeFor(pathname, env) {
     return {origin: AT_ORIGIN, path: pathname, key: env.AT_TIMETABLE_KEY, accept: 'application/json', forwardQuery: true, cacheSeconds: 300};
   }
   if (GTFS_PATHS.some(pattern => pattern.test(pathname))) {
-    return {origin: AT_ORIGIN, path: pathname, key: env.AT_GTFS_KEY, accept: 'application/json', forwardQuery: true};
+    return {origin: AT_ORIGIN, path: pathname, keys: gtfsKeys(env), accept: 'application/json', forwardQuery: true};
   }
   if (REALTIME_PATH.test(pathname)) {
     return {origin: AT_ORIGIN, path: pathname, key: env.AT_REALTIME_KEY, accept: 'application/json', forwardQuery: true};
@@ -95,7 +102,9 @@ export default {
 
     const route = routeFor(url.pathname, env);
     if (!route) return jsonResponse({error: 'Endpoint not allowed'}, 404, origin);
-    if (route.forwardQuery && !route.key) return jsonResponse({error: 'Worker secret is not configured'}, 503, origin);
+    if (route.forwardQuery && !route.key && !(route.keys && route.keys.length)) {
+      return jsonResponse({error: 'Worker secret is not configured'}, 503, origin);
+    }
     if (!route.forwardQuery && url.search) return jsonResponse({error: 'Query parameter not allowed'}, 400, origin);
     if (route.forwardQuery) {
       for (const [key, value] of url.searchParams) {
@@ -112,17 +121,21 @@ export default {
     if (cached) return addCors(cached, origin, 'HIT');
 
     let upstream;
-    try {
-      const headers = {
-        'Accept': request.headers.get('Accept') || route.accept,
-        'User-Agent': 'transport-timetable-worker/1.0'
-      };
-      if (route.key) headers['Ocp-Apim-Subscription-Key'] = route.key;
-      upstream = await fetch(target, {
-        headers
-      });
-    } catch {
-      return jsonResponse({error: 'Auckland Transport is temporarily unreachable'}, 502, origin);
+    const keys = route.keys || (route.key ? [route.key] : [null]);
+    for (let index = 0; index < keys.length; index++) {
+      try {
+        const headers = {
+          'Accept': request.headers.get('Accept') || route.accept,
+          'User-Agent': 'transport-timetable-worker/1.0'
+        };
+        if (keys[index]) headers['Ocp-Apim-Subscription-Key'] = keys[index];
+        upstream = await fetch(target, {headers});
+      } catch {
+        return jsonResponse({error: 'Auckland Transport is temporarily unreachable'}, 502, origin);
+      }
+      const retryWithNextKey = [401, 403, 429].includes(upstream.status) && index < keys.length - 1;
+      if (!retryWithNextKey) break;
+      try { await upstream.body?.cancel(); } catch {}
     }
 
     if (!upstream.ok) return jsonResponse({error: 'Auckland Transport request failed', status: upstream.status}, upstream.status, origin);
