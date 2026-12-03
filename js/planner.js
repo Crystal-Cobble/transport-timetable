@@ -1324,25 +1324,31 @@
       if (directionRefs.length < 3) directionRefs.push(item.candidate);
     });
     const secondRefs = [];
-    for (let depth = 0; depth < 3 && secondRefs.length < 64; depth++) {
+    for (let depth = 0; depth < 3; depth++) {
       secondRefsByRouteDirection.forEach(directionRefs => {
-        if (directionRefs[depth] && secondRefs.length < 64) secondRefs.push(directionRefs[depth]);
+        if (directionRefs[depth]) secondRefs.push(directionRefs[depth]);
       });
     }
-    await Promise.all(secondRefs.map(async candidate => {
-      try {
-        const [times, info] = await Promise.all([tripTimes(candidate.ref.trip_id), needInfo ? tripInfo(candidate.ref.trip_id) : Promise.resolve({})]);
-        const boardIndex = tripStopIndex(times, candidate.ref.stop_id, candidate.ref.stop_sequence);
-        if (boardIndex < 0) return;
-        times.slice(boardIndex + 1).forEach(time => {
-          const endStop = endById.get(time.stop_id);
-          if (!endStop) return;
-          const route = makeTransitRoute(candidate.pair.record.ref, candidate.ref, candidate.pair.record.times, times,
-            endStop, catalog, routeCatalog, requestedAt, state.timeMode, candidate.pair.record.info, info);
-          if (route) results.push(route);
-        });
-      } catch {}
-    }));
+    const secondRefBatchSize = 64;
+    const secondRefSearchLimit = 256;
+    for (let offset = 0; offset < Math.min(secondRefs.length, secondRefSearchLimit); offset += secondRefBatchSize) {
+      const batch = secondRefs.slice(offset, offset + secondRefBatchSize);
+      await Promise.all(batch.map(async candidate => {
+        try {
+          const [times, info] = await Promise.all([tripTimes(candidate.ref.trip_id), needInfo ? tripInfo(candidate.ref.trip_id) : Promise.resolve({})]);
+          const boardIndex = tripStopIndex(times, candidate.ref.stop_id, candidate.ref.stop_sequence);
+          if (boardIndex < 0) return;
+          times.slice(boardIndex + 1).forEach(time => {
+            const endStop = endById.get(time.stop_id);
+            if (!endStop) return;
+            const route = makeTransitRoute(candidate.pair.record.ref, candidate.ref, candidate.pair.record.times, times,
+              endStop, catalog, routeCatalog, requestedAt, state.timeMode, candidate.pair.record.info, info);
+            if (route) results.push(route);
+          });
+        } catch {}
+      }));
+      if (results.some(route => route.source === 'transit')) break;
+    }
     const uniqueRoutes = new Map();
     results.forEach(route => {
       const key = route.id;
