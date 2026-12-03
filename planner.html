@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en-NZ">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0073bd">
+  <meta name="description" content="Plan a connected journey across Tāmaki Makaurau by public transport, walking and cycling.">
+  <title>Journey planner | Auckland Transport</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="css/planner.css">
+</head>
+<body>
+  <header class="planner-brandbar">
+    <div class="brandbar-inner">
+      <img class="brand-logo" src="images/at_logo_pack/AT_Logo_White_RGB.png" alt="Auckland Transport">
+      <div class="brand-copy">
+        <p class="brand-eyebrow">Auckland Transport <span aria-hidden="true">·</span> Journey planner</p>
+        <h1>Make the whole journey yours.</h1>
+        <p class="brand-intro">Find a way across Tāmaki Makaurau that works for you.</p>
+      </div>
+      <span class="prototype-label"><span class="prototype-dot" aria-hidden="true"></span> Planner preview</span>
+    </div>
+  </header>
+
+  <main class="planner-shell">
+    <section class="search-card" aria-labelledby="search-title">
+      <div class="search-heading">
+        <div>
+          <p class="eyebrow">Your trip, your way</p>
+          <h2 id="search-title">Where would you like to go?</h2>
+          <p class="search-intro">Mix public transport, walking and cycling in one journey.</p>
+        </div>
+        <button class="swap-button" id="swap-places" type="button" aria-label="Swap origin and destination" title="Swap origin and destination">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h12l-3-3m3 3-3 3M17 17H5l3 3m-3-3 3-3"/></svg>
+        </button>
+      </div>
+
+      <form id="journey-form" autocomplete="off">
+        <div class="place-fields">
+          <div class="field-marker" aria-hidden="true"><span class="origin-marker"></span><span class="marker-connector"></span><span class="destination-marker"></span></div>
+          <div class="place-inputs">
+            <div class="place-field" data-place="origin">
+              <label for="origin-input">From</label>
+              <div class="input-row">
+                <input id="origin-input" name="origin" type="search" role="combobox" aria-autocomplete="list" aria-controls="origin-suggestions" aria-expanded="false" placeholder="Address, place or stop" value="Waitematā Station (Britomart)">
+                <button class="map-pick" type="button" data-pick="origin" aria-label="Choose origin on map" title="Choose origin on map"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10c0 5-8 11-8 11S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/></svg></button>
+              </div>
+              <div class="suggestion-list" id="origin-suggestions" role="listbox" hidden></div>
+            </div>
+            <div class="place-field" data-place="destination">
+              <label for="destination-input">To</label>
+              <div class="input-row">
+                <input id="destination-input" name="destination" type="search" role="combobox" aria-autocomplete="list" aria-controls="destination-suggestions" aria-expanded="false" placeholder="Address, place or stop" value="Auckland University of Technology">
+                <button class="map-pick" type="button" data-pick="destination" aria-label="Choose destination on map" title="Choose destination on map"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10c0 5-8 11-8 11S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/></svg></button>
+              </div>
+              <div class="suggestion-list" id="destination-suggestions" role="listbox" hidden></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="quick-places" aria-label="Suggested places">
+          <span class="quick-label">Quick places</span>
+          <button type="button" class="quick-place" data-quick-place="Waitematā Station (Britomart)" data-lat="-36.84431" data-lng="174.76869">Britomart</button>
+          <button type="button" class="quick-place" data-quick-place="Auckland University of Technology" data-lat="-36.852" data-lng="174.768">AUT City Campus</button>
+          <button type="button" class="quick-place" data-quick-place="Glenbrook Reserve Community Hall" data-lat="-37.1915185" data-lng="174.760055">Glenbrook Reserve</button>
+          <button type="button" class="quick-place" data-quick-place="Glenbrook Beach Boat Ramp Reserve" data-lat="-37.159342" data-lng="174.7035295">Glenbrook Beach</button>
+          <button type="button" class="quick-place" data-quick-place="Glenbrook Vintage Railway" data-lat="-37.2087418" data-lng="174.7864056">Glenbrook Railway</button>
+          <button type="button" class="save-place" id="save-place" title="Save the current destination">＋ Save destination</button>
+          <div class="saved-place-list" id="saved-place-list"></div>
+          <div class="recent-searches" id="recent-searches" hidden><span class="quick-label">Recent journeys</span><div class="saved-place-list" id="recent-search-list"></div></div>
+        </div>
+
+        <div class="planning-controls">
+          <div class="time-control">
+            <div class="segmented" role="group" aria-label="Plan by departure or arrival time">
+              <button type="button" class="segment is-active" data-time-mode="depart" aria-pressed="true">Depart at</button>
+              <button type="button" class="segment" data-time-mode="arrive" aria-pressed="false">Arrive by</button>
+            </div>
+            <label class="visually-hidden" for="travel-time">Date and time</label>
+            <input id="travel-time" type="datetime-local">
+          </div>
+          <label class="sort-control" for="sort-routes"><span>Prioritise</span>
+            <select id="sort-routes" aria-label="Prioritise route options">
+              <option value="balanced">Best overall</option>
+              <option value="fastest">Fastest</option>
+              <option value="transfers">Fewest transfers</option>
+              <option value="walking">Least walking</option>
+              <option value="cycling">Least cycling</option>
+              <option value="accessible">Most accessible</option>
+              <option value="reliable">Most reliable</option>
+            </select>
+          </label>
+        </div>
+
+        <fieldset class="mode-fieldset">
+          <legend>Travel modes</legend>
+          <div class="mode-options">
+            <label class="mode-option"><input type="checkbox" data-mode="bus" checked><span class="mode-icon mode-icon--bus" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 17V6.5C5 5.1 6.1 4 7.5 4h9C17.9 4 19 5.1 19 6.5V17M5 10h14M7 17v2m10-2v2M5 14h14"/><circle cx="8" cy="14" r=".8"/><circle cx="16" cy="14" r=".8"/></svg></span><span>Bus</span></label>
+            <label class="mode-option"><input type="checkbox" data-mode="train" checked><span class="mode-icon mode-icon--train" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="16" rx="3"/><path d="M5 11h14M8 22l3-3m5 3-3-3"/><circle cx="9" cy="15" r="1"/><circle cx="15" cy="15" r="1"/></svg></span><span>Train</span></label>
+            <label class="mode-option"><input type="checkbox" data-mode="ferry" checked><span class="mode-icon mode-icon--ferry" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 14h16l-2.5 5h-11L4 14Zm3 0V8h10v6m-7-6V5h4v3M3 21c1.2-1 2.4-1 3.6 0s2.4 1 3.6 0 2.4-1 3.6 0 2.4 1 3.6 0 2.4-1 3.6 0"/></svg></span><span>Ferry</span></label>
+            <label class="mode-option"><input type="checkbox" data-mode="walk" checked><span class="mode-icon mode-icon--walk" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="14" cy="5" r="2"/><path d="m12 9-2 5 4 2 2 5m-6-7-4 3-2 4m7-11 4 2 3 1"/></svg></span><span>Walk</span></label>
+            <label class="mode-option"><input type="checkbox" data-mode="cycle"><span class="mode-icon mode-icon--cycle" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="6" cy="17" r="4"/><circle cx="18" cy="17" r="4"/><path d="m6 17 4-8 4 8H6m4-8h4m0 0 4 8m-8-8H7"/></svg></span><span>Cycle</span></label>
+          </div>
+        </fieldset>
+        <p class="mode-help">Cycle combines with transit for the ride to or from a stop. “Travelling with” sets whether a bike is carried aboard.</p>
+
+        <details class="preferences">
+          <summary><span class="preferences-symbol" aria-hidden="true">＋</span>More journey preferences <span class="summary-note">access, bike, hills and walking</span></summary>
+          <div class="preferences-body">
+            <label class="preference-row" for="vehicle-profile"><span><strong>Travelling with</strong><small>Service compatibility can depend on the vehicle.</small></span>
+              <select id="vehicle-profile"><option value="none">No bike or scooter</option><option value="bike">Full-size bicycle</option><option value="ebike">E-bike</option><option value="folding">Folding bicycle</option><option value="scooter">Foldable e-scooter</option></select>
+            </label>
+            <label class="preference-row" for="max-walk"><span><strong>Maximum walking distance</strong><small id="walk-limit-label">Up to 1.5 km to connect with transit</small></span><input id="max-walk" type="range" min="0" max="5" step="0.5" value="1.5"></label>
+            <label class="toggle-row"><input type="checkbox" id="step-free"><span><strong>Step-free journey</strong><small>Prefer accessible stops and transfers</small></span></label>
+            <label class="toggle-row"><input type="checkbox" id="avoid-hills"><span><strong>Avoid steep hills</strong><small>Favor gentler mapped routes where available</small></span></label>
+            <label class="toggle-row"><input type="checkbox" id="protected-cycling" checked><span><strong>Prefer cycling paths and cycle lanes</strong><small>Favor mapped routes away from traffic where available</small></span></label>
+            <label class="toggle-row"><input type="checkbox" id="reliable-connections" checked><span><strong>Allow extra connection time</strong><small>Give transfers a more comfortable buffer</small></span></label>
+            <label class="preference-row" for="walk-pace"><span><strong>Walking pace</strong><small>Adjust walking time estimates</small></span><select id="walk-pace"><option value="slow">Easy pace</option><option value="normal" selected>Steady pace</option><option value="fast">Brisk pace</option></select></label>
+            <label class="preference-row" for="cycle-pace"><span><strong>Cycling pace</strong><small>Adjust cycling time estimates</small></span><select id="cycle-pace"><option value="easy">Easy · 12 km/h</option><option value="steady" selected>Steady · 15 km/h</option><option value="brisk">Brisk · 20 km/h</option></select></label>
+          </div>
+        </details>
+
+        <button class="plan-button" type="submit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg>Find journey options</button>
+      </form>
+    </section>
+
+    <div class="planner-layout" id="planner-layout">
+      <section class="results-column" aria-labelledby="results-title">
+        <div class="results-heading">
+          <div><p class="eyebrow">Your route options</p><h2 id="results-title">A few ways to get there</h2></div>
+          <div class="view-switch" role="group" aria-label="Choose routes or map view">
+            <button class="view-button is-active" type="button" data-view="routes" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span>Routes</span></button>
+            <button class="view-button" type="button" data-view="map" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3V6Zm6-3v15m6-12v15"/></svg><span>Map</span></button>
+          </div>
+        </div>
+        <div class="preview-notice" role="note"><span class="notice-icon" aria-hidden="true">i</span><p><strong>Scheduled journey planner.</strong> Timetables come from Auckland Transport. Live service alerts, trip updates and vehicle positions are checked separately; walking and cycling distances are estimates, and fares are not connected.</p></div>
+        <div class="result-summary" aria-live="polite"><span id="option-count">Plan a journey to see results</span><span class="sample-badge"><span aria-hidden="true">●</span> Approximate distances</span></div>
+        <div class="route-list" id="route-list" aria-label="Journey options"></div>
+        <div class="connection-note" id="live-service-info" role="status" aria-live="polite"><span class="connection-mark" aria-hidden="true">↗</span><span><strong id="live-service-title">Connecting to Auckland Transport live updates</strong><small id="live-service-copy">Checking service alerts, trip updates and vehicle positions.</small></span></div>
+      </section>
+
+      <section class="map-column" aria-label="Journey map and itinerary">
+        <div class="map-frame">
+          <div id="journey-map" role="application" aria-label="Map showing the selected journey"></div>
+          <div class="map-topline"><div class="map-label"><span class="map-pulse" aria-hidden="true"></span><span id="map-caption">Auckland city centre · route preview</span></div><button id="map-recenter" type="button" class="map-recenter" title="Show the full journey on the map" aria-label="Show the full journey on the map"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/></svg></button></div>
+          <div class="map-legend" aria-label="Map route legend"><span><i class="legend-walk"></i>Walking</span><span><i class="legend-transit"></i>Public transport</span><span><i class="legend-cycle"></i>Cycling</span></div>
+          <div class="map-disclaimer" id="map-route-status" role="status" aria-live="polite">Plan a journey to view its route.</div>
+        </div>
+        <section class="itinerary-card" id="itinerary-card" aria-labelledby="itinerary-title">
+          <div class="itinerary-heading"><div><p class="eyebrow">Selected option</p><h2 id="itinerary-title">Journey details</h2></div><button class="share-button" id="share-journey" type="button" aria-label="Copy a link to this preview" title="Copy a link to this preview"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.7 10.7 6.6-4.4m-6.6 7 6.6 4.4"/></svg></button></div>
+          <div id="route-detail"></div>
+        </section>
+      </section>
+    </div>
+  </main>
+
+  <dialog class="navigation-dialog" id="navigation-dialog" aria-labelledby="navigation-title">
+    <form method="dialog"><button class="dialog-close" aria-label="Close navigation preview">×</button></form>
+    <div class="navigation-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 21s7-5.4 7-12a7 7 0 1 0-14 0c0 6.6 7 12 7 12Z"/><circle cx="12" cy="9" r="2.5"/></svg></div>
+    <p class="eyebrow">On your way</p><h2 id="navigation-title">Journey preview</h2>
+    <p class="navigation-copy" id="navigation-copy">Step-by-step guidance and live service updates will appear here when navigation is connected.</p>
+    <div class="navigation-next"><span class="next-step-icon" aria-hidden="true">1</span><span><strong id="navigation-next-step">Head towards your first stop</strong><small>Navigation preview · GPS is off</small></span></div>
+    <button type="button" class="plan-button dialog-action" id="use-location">Use my location</button>
+  </dialog>
+  <div class="planner-toast" id="planner-toast" role="status" aria-live="polite"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="js/beta-api-config.js"></script>
+<script src="data/map-backups/map-backups.js"></script>
+  <script src="js/planner.js"></script>
+</body>
+</html>

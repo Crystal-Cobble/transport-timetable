@@ -83,3 +83,4 @@
 .popup-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);column-gap:12px}
 .popup-section--wide{grid-column:1/-1}
 .popup-section--last{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.site-footer{padding:14px 20px 24px;text-align:center;font-size:.75rem}.site-footer a{color:#0073bd;font-weight:700;text-decoration:underline;text-underline-offset:3px}
