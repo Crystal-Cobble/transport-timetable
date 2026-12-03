@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "feedPublisher": "Auckland Transport",
+  "feedVersion": "VDV_Merge_119_3_D_1_340.08584065263067942529490988745CU50",
+  "feedStartDate": "20261112",
+  "feedEndDate": "20270207",
+  "stopCount": 7036,
+  "tripCount": 43594,
+  "stopTimeCount": 1343070,
+  "stopHeadsignCount": 280,
+  "stopTimesFile": "stop-times.bin.gz",
+  "shapesFile": "shapes.txt.gz"
+}

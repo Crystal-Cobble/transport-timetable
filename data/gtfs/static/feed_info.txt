@@ -1,0 +1,2 @@
+feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date,feed_version
+Auckland Transport,http://www.aucklandtransport.govt.nz,en,20261112,20270207,VDV_Merge_119_3_D_1_340.08584065263067942529490988745CU50

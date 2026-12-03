@@ -3,15 +3,12 @@
 
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const CONFIG = Object.assign({apiBase: 'https://transport-timetable-api.baileylivingstonnz.workers.dev'}, window.AT_BETA_CONFIG || {});
+  const STATIC_GTFS_ROOT = 'data/gtfs/static/';
   const SAVED_KEY = 'at-planner-saved-places-v1';
   const RECENT_KEY = 'at-planner-recent-journeys-v1';
   const PROFILE_KEY = 'at-planner-vehicle-profile-v1';
   const PREFERENCES_KEY = 'at-planner-preferences-v1';
-  const API_ROOT = String(CONFIG.apiBase || '').replace(/\/+$/, '');
   const routeGeometryRequests = new WeakSet();
-  let activeApiRequests = 0;
-  const apiRequestQueue = [];
 
   const state = {
     timeMode: 'depart',
@@ -23,10 +20,8 @@
     defaultTimeValue: '',
     searchController: null,
     planTimer: 0,
-    liveTimer: 0,
-    liveRequestSequence: 0,
     liveStatus: {
-      loading: true,
+      loading: false,
       alertsAvailable: false,
       updatesAvailable: false,
       alerts: [],
@@ -36,6 +31,13 @@
       refreshedAt: 0,
       feedTimestamp: 0
     },
+    staticGtfsPromise: null,
+    staticGtfs: null,
+    scheduleIndexPromise: null,
+    scheduleIndex: null,
+    activeTripCache: new Map(),
+    staticShapesPromise: null,
+    staticShapesText: null,
     stopsByDate: new Map(),
     routeCatalogPromise: null,
     routeCatalog: null,
@@ -179,21 +181,15 @@
       .slice(0, 6).map(result => result.place);
   }
   async function findPlaces(query, signal, field, currentSequence) {
-    const date = nzDate();
     const numeric = /^\d+$/.test(query.trim());
-    const filterName = numeric ? 'filter[stop_code]' : 'filter[stop_name]';
-    const searchText = numeric ? query.trim() + '*' : '*' + query.trim() + '*';
-    const url = new URL(API_ROOT + '/gtfs/v3/stops');
-    url.searchParams.set('filter[date]', date);
-    url.searchParams.set(filterName, searchText);
-    url.searchParams.set('page[limit]', '40');
-
     let stops = [];
     let stopSearchFailed = false;
     try {
-      const response = await fetch(url, {headers: {Accept: 'application/json'}, signal});
-      if (!response.ok) throw new Error('Stop lookup unavailable');
-      stops = records(await response.json()).map(normalizeStop).filter(stop => stop.name !== 'Unnamed stop');
+      const gtfs = await loadStaticGtfs();
+      const normalizedQuery = normalizedSearchText(query);
+      stops = gtfs.stops.filter(stop => numeric
+        ? String(stop.code || '').startsWith(query.trim())
+        : normalizedSearchText(stop.name).includes(normalizedQuery));
     } catch (error) {
       if (error.name === 'AbortError') throw error;
       stopSearchFailed = true;
@@ -234,7 +230,7 @@
     } catch (error) {
       if (error.name === 'AbortError') throw error;
       if (localMatches.length) return localMatches;
-      throw new Error(stopSearchFailed ? 'Auckland Transport and place search are temporarily unavailable.' : 'Place search is temporarily unavailable.');
+      throw new Error(stopSearchFailed ? 'Local Auckland Transport stop data and place search are temporarily unavailable.' : 'Place search is temporarily unavailable.');
     }
     const geocoded = matches.slice(0, 6).map(place => ({
       name: place.name || place.display_name.split(',')[0],
@@ -301,281 +297,214 @@
     $('#' + field + '-input').setAttribute('aria-expanded', 'false');
   }
 
-  function apiUrl(path, params = {}) {
-    const url = new URL(API_ROOT + path);
-    Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, String(value)));
-    return url.toString();
-  }
-  async function acquireApiRequestSlot() {
-    if (activeApiRequests >= 8) await new Promise(resolve => apiRequestQueue.push(resolve));
-    activeApiRequests++;
-  }
-  function releaseApiRequestSlot() {
-    activeApiRequests = Math.max(0, activeApiRequests - 1);
-    const next = apiRequestQueue.shift();
-    if (next) next();
-  }
-  async function requestJson(url, retry = 0) {
-    await acquireApiRequestSlot();
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      releaseApiRequestSlot();
-    };
-    try {
-      const response = await fetch(url, {headers: {Accept: 'application/json'}});
-      if (response.status === 429 && retry < 2) {
-        release();
-        await sleep(350 * (retry + 1));
-        return requestJson(url, retry + 1);
-      }
-      if (!response.ok) throw new Error('Auckland Transport returned ' + response.status + '.');
-      return response.json();
-    } finally {
-      release();
+  function parseCsv(content) {
+    const source = String(content || '').replace(/^\uFEFF/, '');
+    const rows = [];
+    let row = [], field = '', quoted = false;
+    const pushField = () => { row.push(field); field = ''; };
+    for (let index = 0; index < source.length; index++) {
+      const character = source[index];
+      if (quoted) {
+        if (character === '"' && source[index + 1] === '"') { field += '"'; index++; }
+        else if (character === '"') quoted = false;
+        else field += character;
+      } else if (character === '"' && !field) quoted = true;
+      else if (character === ',') pushField();
+      else if (character === '\n' || character === '\r') {
+        if (character === '\r' && source[index + 1] === '\n') index++;
+        pushField();
+        if (row.some(value => value !== '')) rows.push(row);
+        row = [];
+      } else field += character;
     }
+    if (field || row.length) {
+      pushField();
+      if (row.some(value => value !== '')) rows.push(row);
+    }
+    const headers = rows.shift() || [];
+    return rows.map(values => Object.fromEntries(headers.map((header, index) => [header, values[index] || ''])));
   }
-  function cachedRequest(cache, url) {
-    if (cache.has(url)) return cache.get(url);
-    const pending = requestJson(url).catch(error => { cache.delete(url); throw error; });
-    cache.set(url, pending);
-    return pending;
+  async function fetchStaticText(file) {
+    const response = await fetch(STATIC_GTFS_ROOT + file, {headers: {Accept: 'text/plain, application/json'}});
+    if (!response.ok) throw new Error('Could not load local Auckland Transport data file ' + file + '.');
+    return response.text();
+  }
+  function loadStaticGtfs() {
+    if (!state.staticGtfsPromise) {
+      state.staticGtfsPromise = Promise.all([
+        fetchStaticText('manifest.json').then(JSON.parse),
+        fetchStaticText('stops.txt').then(parseCsv),
+        fetchStaticText('routes.txt').then(parseCsv),
+        fetchStaticText('trips.txt').then(parseCsv),
+        fetchStaticText('calendar.txt').then(parseCsv),
+        fetchStaticText('calendar_dates.txt').then(parseCsv)
+      ]).then(([manifest, stopRows, routeRows, tripRows, calendarRows, exceptionRows]) => {
+        if (Number(manifest.schemaVersion) !== 1) throw new Error('The local GTFS index version is not supported.');
+        if (stopRows.length !== Number(manifest.stopCount) || tripRows.length !== Number(manifest.tripCount)) {
+          throw new Error('The local GTFS tables do not match their index. Rebuild the local GTFS assets.');
+        }
+        const stops = stopRows.map(normalizeStop);
+        const routes = new Map(routeRows.map(route => [route.route_id, route]));
+        const tripsById = new Map(tripRows.map(trip => [trip.trip_id, trip]));
+        const stopIndexById = new Map(stops.map((stop, index) => [stop.id, index]));
+        const tripIndexById = new Map(tripRows.map((trip, index) => [trip.trip_id, index]));
+        const calendarsByService = new Map(calendarRows.map(calendar => [calendar.service_id, calendar]));
+        const exceptionsByDate = new Map();
+        exceptionRows.forEach(exception => {
+          if (!exceptionsByDate.has(exception.date)) exceptionsByDate.set(exception.date, new Map());
+          exceptionsByDate.get(exception.date).set(exception.service_id, Number(exception.exception_type));
+        });
+        const gtfs = {manifest, stops, routes, trips: tripRows, tripsById, stopIndexById,
+          tripIndexById, calendarsByService, exceptionsByDate};
+        state.staticGtfs = gtfs;
+        return gtfs;
+      }).catch(error => {
+        state.staticGtfsPromise = null;
+        throw error;
+      });
+    }
+    return state.staticGtfsPromise;
+  }
+  function dateToGtfs(date) { return String(date || '').replace(/-/g, ''); }
+  function formatGtfsDate(value) {
+    const date = String(value || '');
+    return date.length === 8 ? date.slice(6, 8) + ' ' + ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][Number(date.slice(4, 6)) - 1] + ' ' + date.slice(0, 4) : date;
+  }
+  function ensureFeedDate(date, manifest) {
+    const selected = dateToGtfs(date);
+    if (!/^\d{8}$/.test(selected) || selected < manifest.feedStartDate || selected > manifest.feedEndDate) {
+      throw new Error('The local Auckland Transport timetable covers ' + formatGtfsDate(manifest.feedStartDate) +
+        ' to ' + formatGtfsDate(manifest.feedEndDate) + '. Choose a date in that range or update the local GTFS files.');
+    }
   }
   function loadStopCatalog(date) {
     if (state.stopsByDate.has(date)) return state.stopsByDate.get(date);
-    const promise = requestJson(apiUrl('/gtfs/v3/stops', {'filter[date]': date}))
-      .then(json => records(json).map(normalizeStop).filter(stop => stop.id && Number.isFinite(stop.lat) && Number.isFinite(stop.lng)));
+    const promise = loadStaticGtfs().then(gtfs => {
+      ensureFeedDate(date, gtfs.manifest);
+      const selected = dateToGtfs(date);
+      return gtfs.stops.filter(stop => (!stop.start_date || stop.start_date <= selected) && (!stop.end_date || stop.end_date >= selected));
+    });
     state.stopsByDate.set(date, promise);
     promise.catch(() => state.stopsByDate.delete(date));
     while (state.stopsByDate.size > 2) state.stopsByDate.delete(state.stopsByDate.keys().next().value);
     return promise;
   }
-  function realtimeRoot(json) {
-    return json && json.response && !Array.isArray(json.response) ? json.response : json || {};
-  }
-  function realtimeEntities(json) {
-    const root = realtimeRoot(json);
-    return Array.isArray(root.entity) ? root.entity : [];
-  }
-  function realtimeFeedTime(json) {
-    const timestamp = Number(realtimeRoot(json).header && realtimeRoot(json).header.timestamp);
-    return Number.isFinite(timestamp) ? (timestamp > 1e12 ? timestamp : timestamp * 1000) : 0;
-  }
-  function translatedText(value) {
-    if (!value) return '';
-    const translations = Array.isArray(value.translation) ? value.translation : [];
-    const selected = translations.find(item => String(item.language || '').toLowerCase().startsWith('en')) || translations[0];
-    const clean = input => text(input).replace(/Â·/g, '·').replace(/â€™/g, '’').trim();
-    return selected ? clean(selected.text) : typeof value === 'string' ? clean(value) : '';
-  }
-  function normalizeLiveAlert(entity) {
-    const alert = entity && (entity.alert || entity.service_alert || entity);
-    if (!alert || typeof alert !== 'object') return null;
-    const periods = Array.isArray(alert.active_period) ? alert.active_period : [];
-    const now = Date.now() / 1000;
-    const active = !periods.length || periods.some(period => {
-      const start = Number(period.start), end = Number(period.end);
-      return (!Number.isFinite(start) || start <= now) && (!Number.isFinite(end) || end > now);
-    });
-    if (!active) return null;
-    return {
-      id: entity.id || alert.id || '',
-      header: translatedText(alert.header_text) || translatedText(alert.description_text) || 'Auckland Transport service update',
-      description: translatedText(alert.description_text),
-      effect: text(alert.effect_detail && translatedText(alert.effect_detail) || alert.effect || ''),
-      severity: text(alert.severity_level || ''),
-      informedEntities: Array.isArray(alert.informed_entity) ? alert.informed_entity : []
-    };
-  }
-  function parseLiveTripUpdates(json) {
-    const updates = new Map();
-    realtimeEntities(json).forEach(entity => {
-      const update = entity && (entity.trip_update || entity.tripUpdate || entity);
-      const tripId = update && update.trip && (update.trip.trip_id || update.trip.tripId);
-      if (tripId) updates.set(String(tripId), update);
-    });
-    return updates;
-  }
-  function parseLiveVehicles(json) {
-    const vehicles = new Map();
-    realtimeEntities(json).forEach(entity => {
-      const vehicle = entity && (entity.vehicle || entity.vehicle_position || entity);
-      if (!vehicle || typeof vehicle !== 'object') return;
-      const trip = vehicle && (vehicle.trip || {});
-      const position = vehicle && (vehicle.position || {});
-      const lat = Number(position.latitude ?? (vehicle && vehicle.latitude));
-      const lng = Number(position.longitude ?? (vehicle && (vehicle.longitude ?? vehicle.lon)));
-      if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return;
-      const tripId = String(trip.trip_id || trip.tripId || '');
-      const routeId = String(trip.route_id || trip.routeId || vehicle.route_id || '');
-      if (!tripId) return;
-      const assigned = vehicle.vehicle || {};
-      vehicles.set(tripId, {
-        tripId, routeId, lat, lng,
-        id: String(assigned.id || vehicle.vehicle_id || ''),
-        label: String(assigned.label || vehicle.label || ''),
-        timestamp: Number(vehicle.timestamp || 0)
-      });
-    });
-    return vehicles;
-  }
-  async function loadLiveServiceData() {
-    const sequence = ++state.liveRequestSequence;
-    state.liveStatus.loading = !state.liveStatus.refreshedAt;
-    renderLiveServiceInfo();
-    const [alertsResult, updatesResult, vehiclesResult] = await Promise.allSettled([
-      requestJson(apiUrl('/realtime/legacy/servicealerts')),
-      requestJson(apiUrl('/realtime/legacy/tripupdates')),
-      requestJson(apiUrl('/realtime/legacy/vehiclelocations'))
-    ]);
-    if (sequence !== state.liveRequestSequence) return;
-    const status = state.liveStatus;
-    if (alertsResult.status === 'fulfilled') {
-      status.alerts = realtimeEntities(alertsResult.value).map(normalizeLiveAlert).filter(Boolean);
-      status.alertsAvailable = true;
-    }
-    if (updatesResult.status === 'fulfilled') {
-      status.tripUpdates = parseLiveTripUpdates(updatesResult.value);
-      status.updatesAvailable = true;
-    }
-    if (vehiclesResult.status === 'fulfilled') {
-      status.vehicles = parseLiveVehicles(vehiclesResult.value);
-      status.vehiclesAvailable = true;
-    }
-    status.refreshedAt = Date.now();
-    status.feedTimestamp = Math.max(
-      alertsResult.status === 'fulfilled' ? realtimeFeedTime(alertsResult.value) : 0,
-      updatesResult.status === 'fulfilled' ? realtimeFeedTime(updatesResult.value) : 0,
-      vehiclesResult.status === 'fulfilled' ? realtimeFeedTime(vehiclesResult.value) : 0
-    ) || status.feedTimestamp;
-    status.loading = false;
-    renderLiveServiceInfo();
-    if (state.map) refreshMap();
-  }
-  function liveDelaySeconds(update) {
-    if (!update) return null;
-    const delay = Number(update.delay);
-    if (Number.isFinite(delay)) return delay;
-    const stops = Array.isArray(update.stop_time_update) ? update.stop_time_update : [];
-    for (const stop of stops) {
-      const value = stop.departure && stop.departure.delay != null ? stop.departure.delay
-        : stop.arrival && stop.arrival.delay != null ? stop.arrival.delay : null;
-      if (value != null && Number.isFinite(Number(value))) return Number(value);
-    }
-    return null;
-  }
-  function liveDelayLabel(seconds) {
-    if (seconds == null) return 'live update received';
-    const minutes = Math.round(seconds / 60);
-    if (minutes > 1) return minutes + ' min late';
-    if (minutes < -1) return Math.abs(minutes) + ' min early';
-    return 'on time';
-  }
-  function liveAlertMatchesRoute(alert, route) {
-    if (!route) return true;
-    const routeIds = new Set(route.routeIds || []);
-    const stopIds = new Set((route.legs || []).filter(leg => ['bus', 'train', 'ferry'].includes(leg.mode))
-      .flatMap(leg => [leg.from && leg.from.id, leg.to && leg.to.id]).filter(Boolean).map(String));
-    if (!alert.informedEntities.length) return true;
-    return alert.informedEntities.some(entity =>
-      entity.route_id && routeIds.has(String(entity.route_id)) ||
-      entity.stop_id && stopIds.has(String(entity.stop_id)));
-  }
-  function liveVehiclesForRoute(route) {
-    if (!route || !state.liveStatus.vehiclesAvailable) return [];
-    const tripIds = new Set((route.tripIds || []).map(String));
-    const routeIds = new Set((route.routeIds || []).map(String));
-    const transitLegs = (route.legs || []).filter(leg => ['bus','train','ferry'].includes(leg.mode));
-    const stops = transitLegs.flatMap(leg => [leg.from].concat(leg.stopPath || [], [leg.to])).filter(validPoint);
-    const candidates = [...state.liveStatus.vehicles.values()].map(vehicle => {
-      const exactTrip = tripIds.has(vehicle.tripId);
-      const sameRoute = routeIds.has(vehicle.routeId);
-      const distance = stops.length ? Math.min(...stops.map(stop => distanceKm(stop, vehicle))) : Infinity;
-      return {vehicle, exactTrip, sameRoute, distance};
-    }).filter(item => item.exactTrip || item.sameRoute && item.distance <= 3)
-      .sort((a, b) => Number(b.exactTrip) - Number(a.exactTrip) || a.distance - b.distance);
-    return candidates.slice(0, 12).map(item => item.vehicle);
-  }
+  function liveVehiclesForRoute() { return []; }
   function renderLiveServiceInfo() {
     const title = $('#live-service-title'), copy = $('#live-service-copy');
     if (!title || !copy) return;
-    const live = state.liveStatus;
-    if (live.loading && !live.refreshedAt) {
-      title.textContent = 'Connecting to Auckland Transport live updates';
-      copy.textContent = 'Checking service alerts, trip updates and vehicle positions. Scheduled journey search is available while this loads.';
-      return;
-    }
-    if (!live.alertsAvailable && !live.updatesAvailable) {
-      title.textContent = 'Live service information is temporarily unavailable';
-      copy.textContent = 'Auckland Transport’s live feed could not be reached. Scheduled route results remain available.';
-      return;
-    }
-    const route = getSelectedRoute();
-    const transitLegs = route ? (route.legs || []).filter(leg => ['bus', 'train', 'ferry'].includes(leg.mode)) : [];
-    const alerts = live.alerts.filter(alert => liveAlertMatchesRoute(alert, transitLegs.length ? route : null));
-    const updatedAt = live.feedTimestamp || live.refreshedAt;
-    const updatedLabel = updatedAt
-      ? 'Updated ' + new Intl.DateTimeFormat('en-NZ', {timeZone: 'Pacific/Auckland', hour: 'numeric', minute: '2-digit'}).format(new Date(updatedAt)) + '.'
-      : 'Auckland Transport live feed connected.';
-    if (route && transitLegs.length) {
-      const updates = transitLegs.map(leg => ({leg, update: live.tripUpdates.get(String(leg.tripId))}))
-        .filter(item => item.update);
-      const serviceLines = updates.map(item => {
-        const label = item.leg ? [modeLabel(item.leg.mode), item.leg.routeCode].filter(Boolean).join(' ') : 'Service';
-        return label + ': ' + liveDelayLabel(liveDelaySeconds(item.update));
+    title.textContent = 'Local timetable mode';
+    copy.textContent = 'Scheduled journeys use the local Auckland Transport GTFS copy. Live alerts, delays and vehicle positions are not loaded.';
+  }
+  function activeTripsForDate(date, gtfs) {
+    if (state.activeTripCache.has(date)) return state.activeTripCache.get(date);
+    const selected = dateToGtfs(date);
+    ensureFeedDate(date, gtfs.manifest);
+    const weekday = new Date(date + 'T00:00:00Z').getUTCDay();
+    const dayNames = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+    const exceptions = gtfs.exceptionsByDate.get(selected) || new Map();
+    const active = new Uint8Array(gtfs.trips.length);
+    gtfs.trips.forEach((trip, index) => {
+      const exception = exceptions.get(trip.service_id);
+      if (exception === 1) { active[index] = 1; return; }
+      if (exception === 2) return;
+      const calendar = gtfs.calendarsByService.get(trip.service_id);
+      if (calendar && calendar[dayNames[weekday]] === '1' && calendar.start_date <= selected && calendar.end_date >= selected) active[index] = 1;
+    });
+    state.activeTripCache.set(date, active);
+    while (state.activeTripCache.size > 4) state.activeTripCache.delete(state.activeTripCache.keys().next().value);
+    return active;
+  }
+  async function decompressStaticGzip(file) {
+    if (typeof DecompressionStream === 'undefined') throw new Error('This browser cannot open the compressed local GTFS data. Use an up-to-date browser.');
+    const response = await fetch(STATIC_GTFS_ROOT + file, {headers: {Accept: 'application/octet-stream'}});
+    if (!response.ok) throw new Error('Could not load local Auckland Transport data file ' + file + '.');
+    return new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  }
+  function loadScheduleIndex() {
+    if (!state.scheduleIndexPromise) {
+      state.scheduleIndexPromise = Promise.all([
+        loadStaticGtfs(),
+        loadStaticGtfs().then(gtfs => decompressStaticGzip(gtfs.manifest.stopTimesFile))
+      ]).then(([gtfs, buffer]) => {
+        const view = new DataView(buffer), decoder = new TextDecoder();
+        const magic = decoder.decode(new Uint8Array(buffer, 0, 8));
+        const stopCount = view.getUint32(8, true), tripCount = view.getUint32(12, true);
+        const rowCount = view.getUint32(16, true), headsignCount = view.getUint32(20, true);
+        const headsignLength = view.getUint32(24, true), rowOffset = 28 + headsignLength;
+        if (magic !== 'ATGTFS1\0' || stopCount !== gtfs.stops.length || tripCount !== gtfs.trips.length ||
+            rowCount !== Number(gtfs.manifest.stopTimeCount) || rowOffset + rowCount * 16 !== buffer.byteLength) {
+          throw new Error('The local stop-time index is incomplete or does not match this GTFS feed. Rebuild the local GTFS assets.');
+        }
+        const headsigns = JSON.parse(decoder.decode(new Uint8Array(buffer, 28, headsignLength)));
+        if (headsigns.length !== headsignCount) throw new Error('The local stop-time index has an invalid headsign table.');
+        const tripOffsets = new Uint32Array(tripCount + 1), stopOffsets = new Uint32Array(stopCount + 1);
+        for (let rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+          const offset = rowOffset + rowIndex * 16;
+          const tripIndex = view.getUint16(offset, true), stopIndex = view.getUint16(offset + 2, true);
+          if (tripIndex >= tripCount || stopIndex >= stopCount) throw new Error('The local stop-time index contains an invalid trip or stop.');
+          tripOffsets[tripIndex + 1]++;
+          stopOffsets[stopIndex + 1]++;
+        }
+        for (let index = 0; index < tripCount; index++) tripOffsets[index + 1] += tripOffsets[index];
+        for (let index = 0; index < stopCount; index++) stopOffsets[index + 1] += stopOffsets[index];
+        const tripRows = new Uint32Array(rowCount), stopRows = new Uint32Array(rowCount);
+        const tripCursor = tripOffsets.slice(0, tripCount), stopCursor = stopOffsets.slice(0, stopCount);
+        for (let rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+          const offset = rowOffset + rowIndex * 16;
+          tripRows[tripCursor[view.getUint16(offset, true)]++] = rowIndex;
+          stopRows[stopCursor[view.getUint16(offset + 2, true)]++] = rowIndex;
+        }
+        const index = {buffer, view, rowOffset, rowCount, headsigns, tripOffsets, stopOffsets, tripRows, stopRows};
+        state.scheduleIndex = index;
+        return index;
+      }).catch(error => {
+        state.scheduleIndexPromise = null;
+        throw error;
       });
-      if (!updates.length) {
-        const routeLabel = transitLegs.map(leg => [modeLabel(leg.mode), leg.routeCode].filter(Boolean).join(' ')).join(' and ');
-        serviceLines.push(live.updatesAvailable
-          ? 'No live trip update has been published for ' + routeLabel + ' yet. The connected feed contains ' + live.tripUpdates.size.toLocaleString('en-NZ') + ' updates for other trips.'
-          : 'Auckland Transport has not published a live trip update for ' + routeLabel + ' yet.');
-      }
-      if (alerts.length) serviceLines.unshift(alerts.slice(0, 2).map(alert => alert.header).join(' · '));
-      title.textContent = alerts.length ? 'Service alert for this journey' : updates.length ? 'Live updates for this journey' : 'No live update for this service yet';
-      copy.textContent = serviceLines.join(' · ') + ' ' + updatedLabel;
-      return;
     }
-    if (route) {
-      title.textContent = alerts.length ? alerts.length + ' active Auckland Transport service alert' + (alerts.length === 1 ? '' : 's') : 'Live service feed connected';
-      copy.textContent = (alerts.slice(0, 2).map(alert => alert.header).join(' · ') + (alerts.length ? ' · ' : '')) +
-        'Live service alerts, ' + live.tripUpdates.size.toLocaleString('en-NZ') + ' trip updates and ' + live.vehicles.size.toLocaleString('en-NZ') + ' vehicle positions are available. This option has no public transport leg. ' + updatedLabel;
-      return;
-    }
-    title.textContent = alerts.length
-      ? alerts.length + ' active Auckland Transport service alert' + (alerts.length === 1 ? '' : 's')
-      : 'No active Auckland Transport service alerts';
-    const headlines = alerts.slice(0, 2).map(alert => alert.header);
-    const feedSummary = [live.alertsAvailable && 'service alerts', live.updatesAvailable && live.tripUpdates.size + ' trip updates',
-      live.vehiclesAvailable && live.vehicles.size + ' vehicle positions'].filter(Boolean).join(', ');
-    copy.textContent = (headlines.length ? headlines.join(' · ') + ' · ' : '') + 'Live ' + feedSummary + '. ' + updatedLabel;
+    return state.scheduleIndexPromise;
+  }
+  function formatGtfsTime(seconds) {
+    const value = Math.max(0, Number(seconds) || 0);
+    const hour = Math.floor(value / 3600), minute = Math.floor(value % 3600 / 60), second = Math.floor(value % 60);
+    return String(hour).padStart(2, '0') + ':' + String(minute).padStart(2, '0') + ':' + String(second).padStart(2, '0');
   }
   function loadRouteCatalog() {
     if (!state.routeCatalogPromise) {
-      state.routeCatalogPromise = requestJson(apiUrl('/gtfs/v3/routes'))
-        .then(json => new Map(records(json).map(item => { const route = attrs(item); return [route.route_id || item.id, route]; })));
+      state.routeCatalogPromise = loadStaticGtfs().then(gtfs => gtfs.routes);
       state.routeCatalogPromise.catch(() => { state.routeCatalogPromise = null; });
     }
     return state.routeCatalogPromise;
   }
   function tripTimes(tripId) {
-    const url = apiUrl('/gtfs/v3/trips/' + encodeURIComponent(tripId) + '/stoptimes');
-    return cachedRequest(state.tripTimesCache, url).then(json => records(json).map(attrs));
+    if (state.tripTimesCache.has(tripId)) return state.tripTimesCache.get(tripId);
+    const pending = Promise.all([loadStaticGtfs(), loadScheduleIndex()]).then(([gtfs, index]) => {
+      const tripIndex = gtfs.tripIndexById.get(String(tripId));
+      if (tripIndex == null) return [];
+      const times = [];
+      for (let offset = index.tripOffsets[tripIndex]; offset < index.tripOffsets[tripIndex + 1]; offset++) {
+        const rowIndex = index.tripRows[offset], base = index.rowOffset + rowIndex * 16, view = index.view;
+        const stopIndex = view.getUint16(base + 2, true), arrival = view.getUint32(base + 4, true);
+        const departure = view.getUint32(base + 8, true), sequence = view.getUint16(base + 12, true);
+        const headsignIndex = view.getUint16(base + 14, true);
+        times.push({stop_id: gtfs.stops[stopIndex].id, arrival_time: formatGtfsTime(arrival),
+          departure_time: formatGtfsTime(departure), arrival_time_seconds: arrival, departure_time_seconds: departure,
+          stop_sequence: sequence, stop_headsign: index.headsigns[headsignIndex] || ''});
+      }
+      return times.sort((a, b) => a.stop_sequence - b.stop_sequence);
+    }).catch(error => { state.tripTimesCache.delete(tripId); throw error; });
+    state.tripTimesCache.set(tripId, pending);
+    return pending;
   }
   function tripInfo(tripId) {
-    const url = apiUrl('/gtfs/v3/trips/' + encodeURIComponent(tripId));
-    return cachedRequest(state.tripInfoCache, url).then(json => attrs(json.data));
-  }
-  function pointsFromShapeRecords(items) {
-    return items.map(attrs)
-      .sort((a, b) => Number(a.shape_pt_sequence) - Number(b.shape_pt_sequence))
-      .map(point => [Number(point.shape_pt_lat), Number(point.shape_pt_lon)])
-      .filter(point => Number.isFinite(point[0]) && Number.isFinite(point[1]));
+    if (state.tripInfoCache.has(tripId)) return state.tripInfoCache.get(tripId);
+    const pending = loadStaticGtfs().then(gtfs => gtfs.tripsById.get(String(tripId)) || {});
+    state.tripInfoCache.set(tripId, pending);
+    return pending;
   }
   function loadBundledShape(shapeId) {
-    if (window.AT_BETA_ROUTE_SHAPES && Array.isArray(window.AT_BETA_ROUTE_SHAPES[shapeId])) {
-      return Promise.resolve(window.AT_BETA_ROUTE_SHAPES[shapeId]);
-    }
+    if (window.AT_BETA_ROUTE_SHAPES && Array.isArray(window.AT_BETA_ROUTE_SHAPES[shapeId])) return Promise.resolve(window.AT_BETA_ROUTE_SHAPES[shapeId]);
     if (!state.bundledShapesPromise) {
       state.bundledShapesPromise = new Promise(resolve => {
         const script = document.createElement('script');
@@ -587,17 +516,42 @@
     }
     return state.bundledShapesPromise.then(shapes => Array.isArray(shapes[shapeId]) ? shapes[shapeId] : []);
   }
+  async function loadStaticShapesText() {
+    if (state.staticShapesText) return state.staticShapesText;
+    if (!state.staticShapesPromise) {
+      state.staticShapesPromise = loadStaticGtfs().then(async gtfs => {
+        const buffer = await decompressStaticGzip(gtfs.manifest.shapesFile);
+        state.staticShapesText = new TextDecoder().decode(buffer);
+        return state.staticShapesText;
+      }).catch(error => {
+        state.staticShapesPromise = null;
+        throw error;
+      });
+    }
+    return state.staticShapesPromise;
+  }
   function loadGtfsShape(shapeId) {
     if (!shapeId) return Promise.resolve([]);
-    if (window.AT_BETA_ROUTE_SHAPES && Array.isArray(window.AT_BETA_ROUTE_SHAPES[shapeId])) {
-      return Promise.resolve(window.AT_BETA_ROUTE_SHAPES[shapeId]);
-    }
+    if (window.AT_BETA_ROUTE_SHAPES && Array.isArray(window.AT_BETA_ROUTE_SHAPES[shapeId])) return Promise.resolve(window.AT_BETA_ROUTE_SHAPES[shapeId]);
     if (state.tripShapeCache.has(shapeId)) return state.tripShapeCache.get(shapeId);
-    const url = apiUrl('/gtfs/v3/shapes', {'filter[shape_id]': shapeId});
-    const pending = requestJson(url)
-      .then(json => pointsFromShapeRecords(records(json)))
-      .then(points => points.length > 1 ? points : loadBundledShape(shapeId))
-      .catch(() => loadBundledShape(shapeId));
+    const pending = loadStaticShapesText().then(source => {
+      const prefix = String(shapeId) + ',', points = [];
+      let start = 0, firstRow = true;
+      while (start < source.length) {
+        let end = source.indexOf('\n', start);
+        if (end < 0) end = source.length;
+        const line = source.slice(start, end).replace(/\r$/, '');
+        if (!firstRow && line.startsWith(prefix)) {
+          const columns = line.split(',');
+          const lat = Number(columns[1]), lng = Number(columns[2]), sequence = Number(columns[3]);
+          if (Number.isFinite(lat) && Number.isFinite(lng) && Number.isFinite(sequence)) points.push({lat, lng, sequence});
+        }
+        firstRow = false;
+        start = end + 1;
+      }
+      points.sort((a, b) => a.sequence - b.sequence);
+      return points.map(point => [point.lat, point.lng]);
+    }).catch(() => loadBundledShape(shapeId));
     state.tripShapeCache.set(shapeId, pending);
     return pending;
   }
@@ -753,7 +707,7 @@
   function serviceWindows(date, hour, mode) {
     const windows = [];
     if (mode === 'depart') {
-      const start = Math.max(1, hour);
+      const start = Math.max(0, hour);
       windows.push({date, start, range: Math.max(1, Math.min(8, 30 - start))});
       if (hour < 3) {
         const previous = new Date(date + 'T00:00:00');
@@ -762,10 +716,7 @@
         windows.push({date: nzDate(previous), start, range: Math.max(1, Math.min(6, 30 - start))});
       }
     } else {
-      // The AT API rejects start_hour=0 with HTTP 400. All early-morning
-      // timetable departures are returned from hour 1 onward, so keep the
-      // request inside its supported range instead of discarding every stop.
-      const start = Math.max(1, hour - 8);
+      const start = Math.max(0, hour - 8);
       windows.push({date, start, range: Math.max(1, Math.min(10, 30 - start))});
       if (hour < 8) {
         const previous = new Date(date + 'T00:00:00');
@@ -880,15 +831,25 @@
     return [...selected.values()];
   }
   async function stopTrips(stop, window) {
-    const url = apiUrl('/gtfs/v3/stops/' + encodeURIComponent(stop.id) + '/stoptrips', {
-      'filter[date]': window.date,
-      'filter[start_hour]': window.start,
-      'filter[hour_range]': window.range
-    });
-    let json;
-    try { json = await requestJson(url); }
-    catch (error) { if (String(error.message).includes('returned 404')) return []; throw error; }
-    return records(json).map(attrs).map(item => Object.assign({}, item, {serviceDate: item.service_date || window.date, boardStop: stop}));
+    const [gtfs, index] = await Promise.all([loadStaticGtfs(), loadScheduleIndex()]);
+    const stopIndex = gtfs.stopIndexById.get(String(stop.id));
+    if (stopIndex == null) return [];
+    const active = activeTripsForDate(window.date, gtfs);
+    const startSeconds = Math.max(0, Number(window.start) || 0) * 3600;
+    const endSeconds = (Math.max(0, Number(window.start) || 0) + Math.max(1, Number(window.range) || 1)) * 3600;
+    const departures = [];
+    for (let offset = index.stopOffsets[stopIndex]; offset < index.stopOffsets[stopIndex + 1]; offset++) {
+      const rowIndex = index.stopRows[offset], base = index.rowOffset + rowIndex * 16, view = index.view;
+      const tripIndex = view.getUint16(base, true), departure = view.getUint32(base + 8, true);
+      if (!active[tripIndex] || departure < startSeconds || departure >= endSeconds) continue;
+      const trip = gtfs.trips[tripIndex];
+      const sequence = view.getUint16(base + 12, true), headsignIndex = view.getUint16(base + 14, true);
+      departures.push({trip_id: trip.trip_id, route_id: trip.route_id, trip_headsign: trip.trip_headsign || '',
+        stop_headsign: index.headsigns[headsignIndex] || '', stop_id: stop.id, stop_sequence: sequence,
+        departure_time: formatGtfsTime(departure), departure_time_seconds: departure,
+        serviceDate: window.date, boardStop: stop});
+    }
+    return departures;
   }
   function routeMode(route) {
     const type = Number(route && route.route_type);
@@ -2490,8 +2451,6 @@
     bindEvents();
     initMap();
     renderRoutes();
-    loadLiveServiceData();
-    state.liveTimer = window.setInterval(loadLiveServiceData, 30000);
     const params = new URLSearchParams(window.location.search);
     const from = params.get('from'), to = params.get('to');
     const sharedPlace = (name, prefix) => {

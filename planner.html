@@ -136,10 +136,10 @@
             <button class="view-button" type="button" data-view="map" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3V6Zm6-3v15m6-12v15"/></svg><span>Map</span></button>
           </div>
         </div>
-        <div class="preview-notice" role="note"><span class="notice-icon" aria-hidden="true">i</span><p><strong>Scheduled journey planner.</strong> Timetables come from Auckland Transport. Live service alerts, trip updates and vehicle positions are checked separately; walking and cycling distances are estimates, and fares are not connected.</p></div>
+        <div class="preview-notice" role="note"><span class="notice-icon" aria-hidden="true">i</span><p><strong>Scheduled journey planner.</strong> Timetables use a local Auckland Transport GTFS copy. Live alerts, delays and vehicle positions are not loaded; walking and cycling distances are estimates, and fares are not connected.</p></div>
         <div class="result-summary" aria-live="polite"><span id="option-count">Plan a journey to see results</span><span class="sample-badge"><span aria-hidden="true">●</span> Approximate distances</span></div>
         <div class="route-list" id="route-list" aria-label="Journey options"></div>
-        <div class="connection-note" id="live-service-info" role="status" aria-live="polite"><span class="connection-mark" aria-hidden="true">↗</span><span><strong id="live-service-title">Connecting to Auckland Transport live updates</strong><small id="live-service-copy">Checking service alerts, trip updates and vehicle positions.</small></span></div>
+        <div class="connection-note" id="live-service-info" role="status" aria-live="polite"><span class="connection-mark" aria-hidden="true">↗</span><span><strong id="live-service-title">Local timetable mode</strong><small id="live-service-copy">Scheduled journeys use the local Auckland Transport GTFS copy. Live alerts, delays and vehicle positions are not loaded.</small></span></div>
       </section>
 
       <section class="map-column" aria-label="Journey map and itinerary">
