@@ -3,7 +3,7 @@
 
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const STATIC_GTFS_ROOT = 'data/gtfs/static/';
+  const STATIC_GTFS_ROOT = new URL('../data/gtfs/static/', document.currentScript && document.currentScript.src || document.baseURI).href;
   const SAVED_KEY = 'at-planner-saved-places-v1';
   const RECENT_KEY = 'at-planner-recent-journeys-v1';
   const PROFILE_KEY = 'at-planner-vehicle-profile-v1';
@@ -328,6 +328,13 @@
     const response = await fetch(STATIC_GTFS_ROOT + file, {headers: {Accept: 'text/plain, application/json'}});
     if (!response.ok) throw new Error('Could not load local Auckland Transport data file ' + file + '.');
     return response.text();
+  }
+  function localGtfsLoadMessage(error) {
+    if (window.location.protocol === 'file:') {
+      return 'Your browser cannot read the local timetable from a file:// page. Open this planner through a local web server so it can access data/gtfs/static/ (for example, run “python -m http.server 8000” in the project folder, then open http://localhost:8000/planner.html).';
+    }
+    const detail = error && error.message ? ' (' + error.message + ')' : '';
+    return 'The local Auckland Transport timetable could not be loaded. Check that data/gtfs/static/ is available beside planner.html.' + detail;
   }
   function loadStaticGtfs() {
     if (!state.staticGtfsPromise) {
@@ -1239,7 +1246,8 @@
     }))));
     const firstResponses = firstRequests.filter(result => result.status === 'fulfilled').map(result => result.value);
     if (!firstResponses.length && firstRequests.length) {
-      state.searchMessage = 'Auckland Transport could not load departures from the nearby stops. Please try again shortly.';
+      const failure = firstRequests.find(result => result.status === 'rejected');
+      state.searchMessage = localGtfsLoadMessage(failure && failure.reason);
       return results;
     }
     let refs = firstResponses.flatMap(result => result.items);
@@ -1729,8 +1737,8 @@
       ? ''
       : 'Nearby stop departures were checked, but no transit connection matched this time and walking limit. Try another departure time or increase the walking limit.';
     return journeys.sort((a, b) => a.duration - b.duration).slice(0, 20);
-    } catch {
-      state.searchMessage = 'Auckland Transport schedules are temporarily unavailable. Any valid direct walking or cycling options are still shown.';
+    } catch (error) {
+      state.searchMessage = localGtfsLoadMessage(error);
       return results;
     }
   }
