@@ -17,7 +17,7 @@ All three pages (`index.html`, `live.html`, and `map.html`) already use this sha
 3. `AT_GTFS_KEY_BACKUP_PRIMARY`
 4. `AT_GTFS_KEY_BACKUP_SECONDARY`
 
-The Worker advances to the next key when Auckland Transport returns `401`, `403`, or `429`, or returns a successful HTTP status with no usable GTFS `data` payload. Empty `data` arrays remain valid results. The secondary and backup secrets are optional. Set the two backup values as encrypted Worker secrets from the `worker` directory with `npx wrangler secret put AT_GTFS_KEY_BACKUP_PRIMARY` and `npx wrangler secret put AT_GTFS_KEY_BACKUP_SECONDARY`.
+The Worker advances to the next key when Auckland Transport returns `401`, `403`, or `429`, or returns a successful HTTP status with no usable GTFS `data` payload. Empty `data` arrays remain valid results. The secondary and backup secrets are optional. Set the two backup values as encrypted Worker secrets from the `worker` directory with `npx wrangler secret put AT_GTFS_KEY_BACKUP_PRIMARY` and `npx wrangler secret put AT_GTFS_KEY_BACKUP_SECONDARY`, then deploy with `npx wrangler deploy`.
 
 The `/vehicle-promotions` endpoint proxies AT Mobile's public `BikesOnBus` promotion feed; it requires no additional secret.
 
