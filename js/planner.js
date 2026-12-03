@@ -943,7 +943,7 @@
       transferWalkKm = estimatedWalkKm(firstAlight, secondBoard);
       const transferWalkMin = minutesForWalk(transferWalkKm);
       const transferWait = (scheduledTime(second.serviceDate, second, 'departure_time') - firstAlightTime) / 60000 - transferWalkMin;
-      if (transferWait < connectionBuffer()) return null;
+      if (transferWait < 0) return null;
       const secondIndex = tripStopIndex(secondTimes, second.stop_id || secondBoard.id, second.stop_sequence);
       if (secondIndex < 0) return null;
       secondBoardTime = scheduledTime(second.serviceDate, secondTimes[secondIndex], 'departure_time');
@@ -1047,7 +1047,8 @@
       duration: Math.max(1, Math.ceil((destinationArrival - departureAt) / 60000)),
       departureAt, arrivalAt: destinationArrival, transferCount: second ? 1 : 0,
       walkKm, cycleKm, requirements, accessible, vehicleStatus,
-      connectionWait: second ? Math.max(0, Math.round((secondBoardTime - firstAlightTime) / 60000)) : 0,
+      connectionWait: second ? Math.max(0, Math.round((secondBoardTime - firstAlightTime) / 60000 - minutesForWalk(transferWalkKm))) : 0,
+      connectionBuffer: connectionBuffer(),
       tags, legs, firstServiceDate: first.serviceDate,
       geometry: [state.places.origin, firstBoard, firstAlight, secondBoard, alightStop, state.places.destination].filter(Boolean),
       routeIds: transitModes.map((_, index) => index ? second.route_id : first.route_id), tripIds,
@@ -1147,7 +1148,7 @@
       .filter(term => term.length > 3 && !['station', 'terminal', 'bus', 'train', 'ferry'].includes(term));
     // Sample directions within each mode before filling the remaining quota.
     // This preserves direct routes such as NX1 when nearby buses run more often.
-    const firstRefLimits = {train: 16, bus: 24, ferry: 8};
+    const firstRefLimits = {train: 16, bus: 72, ferry: 8};
     const refsPerDirection = 12;
     const sampleDirectionRefs = refs => {
       const count = Math.min(refsPerDirection, refs.length);
@@ -1248,12 +1249,28 @@
           transferPairs.push(item);
         }
       });
-    transferPool.forEach(item => {
+    const addTransferPair = item => {
       const key = item.record.ref.trip_id + '|' + item.stop.id;
-      if (!seenTransfer.has(key) && transferPairs.length < 12) {
+      if (!seenTransfer.has(key)) {
         seenTransfer.add(key);
         transferPairs.push(item);
       }
+    };
+    const transferPairLimit = state.timeMode === 'arrive' ? 60 : 12;
+    if (state.timeMode === 'arrive') {
+      const midPairsByTrip = new Map();
+      transferPool.filter(item => item.progress >= .35 && item.progress <= .7).forEach(item => {
+        const key = item.record.ref.trip_id;
+        const previous = midPairsByTrip.get(key);
+        const score = Math.abs(item.progress - .55) + item.rank * .01;
+        if (!previous || score < previous.score) midPairsByTrip.set(key, {item, score});
+      });
+      midPairsByTrip.forEach(({item}) => {
+        if (transferPairs.length < transferPairLimit) addTransferPair(item);
+      });
+    }
+    transferPool.forEach(item => {
+      if (transferPairs.length < transferPairLimit) addTransferPair(item);
     });
     const secondCandidates = [];
     const transferBoardingStops = catalog.filter(stop => stop.locationType === 0);
@@ -1278,7 +1295,7 @@
             if (!transitModes.has(routeMode(route))) return;
             const leave = scheduledTime(ref.serviceDate, ref, 'departure_time');
             const walkMin = minutesForWalk(walkKm);
-            const earliest = pair.at + (connectionBuffer() + walkMin) * 60000;
+            const earliest = pair.at + walkMin * 60000;
             if (leave < earliest) return;
             if (state.timeMode === 'depart' && leave > requestedAt + 10 * 60 * 60000) return;
             if (state.timeMode === 'arrive' && leave > requestedAt) return;
@@ -1321,17 +1338,16 @@
       const routeDirection = routeId + '|' + (headsign || 'direction-unknown');
       if (!secondRefsByRouteDirection.has(routeDirection)) secondRefsByRouteDirection.set(routeDirection, []);
       const directionRefs = secondRefsByRouteDirection.get(routeDirection);
-      if (directionRefs.length < 3) directionRefs.push(item.candidate);
+      if (directionRefs.length < 12) directionRefs.push(item.candidate);
     });
     const secondRefs = [];
-    for (let depth = 0; depth < 3; depth++) {
+    for (let depth = 0; depth < 12; depth++) {
       secondRefsByRouteDirection.forEach(directionRefs => {
         if (directionRefs[depth]) secondRefs.push(directionRefs[depth]);
       });
     }
     const secondRefBatchSize = 64;
-    const secondRefSearchLimit = 256;
-    for (let offset = 0; offset < Math.min(secondRefs.length, secondRefSearchLimit); offset += secondRefBatchSize) {
+    for (let offset = 0; offset < secondRefs.length; offset += secondRefBatchSize) {
       const batch = secondRefs.slice(offset, offset + secondRefBatchSize);
       await Promise.all(batch.map(async candidate => {
         try {
@@ -1347,7 +1363,6 @@
           });
         } catch {}
       }));
-      if (results.some(route => route.source === 'transit')) break;
     }
     const uniqueRoutes = new Map();
     results.forEach(route => {
@@ -1389,8 +1404,9 @@
     if (sort === 'walking') return copy.sort((a, b) => a.walkKm - b.walkKm);
     if (sort === 'cycling') return copy.sort((a, b) => a.cycleKm - b.cycleKm || a.duration - b.duration);
     if (sort === 'accessible') return copy.sort((a, b) => Number(b.accessible === true) - Number(a.accessible === true) || a.duration - b.duration);
-    if (sort === 'reliable') return copy.sort((a, b) => a.transferCount - b.transferCount || a.connectionWait - b.connectionWait || a.duration - b.duration);
+    if (sort === 'reliable') return copy.sort((a, b) => a.transferCount - b.transferCount || b.connectionWait - a.connectionWait || a.duration - b.duration);
     const overallScore = route => route.duration + route.transferCount * 12 + route.walkKm * 3 +
+      (route.transferCount && route.connectionWait < route.connectionBuffer ? route.connectionBuffer - route.connectionWait : 0) +
       (profile() !== 'none' && route.source === 'transit' && route.vehicleStatus === 'uncertain' ? 18 : 0);
     return copy.sort((a, b) => overallScore(a) - overallScore(b));
   }
@@ -1409,7 +1425,11 @@
     const walkLabel = route.walkKm < 1 ? Math.round(route.walkKm * 1000) + ' m walk' : route.walkKm.toFixed(1) + ' km walk';
     const cycleLabel = route.cycleKm ? ' | ' + route.cycleKm.toFixed(1) + ' km cycle' : '';
     const hint = route.source === 'transit'
-      ? (route.transferCount ? 'Scheduled services; connection included' : 'Scheduled Auckland Transport service')
+      ? (route.transferCount
+        ? route.connectionWait < route.connectionBuffer
+          ? 'Short connection: ' + route.connectionWait + ' min after estimated walk'
+          : 'Scheduled services; connection included'
+        : 'Scheduled Auckland Transport service')
       : 'Time and distance estimated; mapped paths shown when available';
     return '<button class="route-card' + (selected ? ' is-selected' : '') + '" type="button" data-route="' + escapeHtml(route.id) + '" aria-pressed="' + selected + '">' +
       '<span class="route-radio" aria-hidden="true"></span><span class="route-main"><span class="route-topline"><span><span class="route-name">' + escapeHtml(route.title) + '</span><span class="route-label">' + escapeHtml(route.subtitle) + '</span></span><span class="route-duration">' + route.duration + ' min<small>Arrive ' + escapeHtml(arrivalFor(route)) + '</small></span></span>' +
