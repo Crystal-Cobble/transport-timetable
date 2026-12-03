@@ -10,6 +10,8 @@
   const PREFERENCES_KEY = 'at-planner-preferences-v1';
   const API_ROOT = String(CONFIG.apiBase || '').replace(/\/+$/, '');
   const routeGeometryRequests = new WeakSet();
+  let activeApiRequests = 0;
+  const apiRequestQueue = [];
 
   const state = {
     timeMode: 'depart',
@@ -304,10 +306,35 @@
     Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, String(value)));
     return url.toString();
   }
-  async function requestJson(url) {
-    const response = await fetch(url, {headers: {Accept: 'application/json'}});
-    if (!response.ok) throw new Error('Auckland Transport returned ' + response.status + '.');
-    return response.json();
+  async function acquireApiRequestSlot() {
+    if (activeApiRequests >= 8) await new Promise(resolve => apiRequestQueue.push(resolve));
+    activeApiRequests++;
+  }
+  function releaseApiRequestSlot() {
+    activeApiRequests = Math.max(0, activeApiRequests - 1);
+    const next = apiRequestQueue.shift();
+    if (next) next();
+  }
+  async function requestJson(url, retry = 0) {
+    await acquireApiRequestSlot();
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      releaseApiRequestSlot();
+    };
+    try {
+      const response = await fetch(url, {headers: {Accept: 'application/json'}});
+      if (response.status === 429 && retry < 2) {
+        release();
+        await sleep(350 * (retry + 1));
+        return requestJson(url, retry + 1);
+      }
+      if (!response.ok) throw new Error('Auckland Transport returned ' + response.status + '.');
+      return response.json();
+    } finally {
+      release();
+    }
   }
   function cachedRequest(cache, url) {
     if (cache.has(url)) return cache.get(url);
@@ -726,7 +753,8 @@
   function serviceWindows(date, hour, mode) {
     const windows = [];
     if (mode === 'depart') {
-      windows.push({date, start: hour, range: Math.max(1, Math.min(8, 30 - hour))});
+      const start = Math.max(1, hour);
+      windows.push({date, start, range: Math.max(1, Math.min(8, 30 - start))});
       if (hour < 3) {
         const previous = new Date(date + 'T00:00:00');
         previous.setDate(previous.getDate() - 1);
@@ -734,7 +762,10 @@
         windows.push({date: nzDate(previous), start, range: Math.max(1, Math.min(6, 30 - start))});
       }
     } else {
-      const start = Math.max(0, hour - 8);
+      // The AT API rejects start_hour=0 with HTTP 400. All early-morning
+      // timetable departures are returned from hour 1 onward, so keep the
+      // request inside its supported range instead of discarding every stop.
+      const start = Math.max(1, hour - 8);
       windows.push({date, start, range: Math.max(1, Math.min(10, 30 - start))});
       if (hour < 8) {
         const previous = new Date(date + 'T00:00:00');
@@ -800,6 +831,19 @@
       if (selected.size < candidateLimit && !selected.has(item.stop.id)) selected.set(item.stop.id, item);
     };
     candidates.slice(0, Math.min(8, candidateLimit)).forEach(add);
+    const parents = new Map(catalog.filter(stop => stop.locationType > 0).map(stop => [stop.id, stop]));
+    const isNamedHub = item => [0, 3, -1].includes(Number(item.stop.vehicleType)) &&
+      /lower albert|hibiscus coast|albany bus station|constellation|westgate|new lynn/i.test(item.stop.name);
+    const isCityHub = item => [0, 3, -1].includes(Number(item.stop.vehicleType)) && /britomart/i.test(item.stop.name);
+    const isMajorBoardingPoint = item => [0, 3, -1].includes(Number(item.stop.vehicleType)) &&
+      /station|terminal|interchange|transport cent(?:re|er)|park and ride/i
+        .test([item.stop.name, parents.get(item.stop.parent)?.name || ''].join(' '));
+    // Keep nearby interchanges such as Lower Albert and Hibiscus Coast in the
+    // sample. A broad uniform sample can skip the only stop serving the next
+    // route even when that stop is only a few hundred metres away.
+    candidates.filter(isNamedHub).forEach(add);
+    candidates.filter(isCityHub).forEach(add);
+    candidates.filter(isMajorBoardingPoint).forEach(add);
 
     // Dense interchanges can have many platforms and ferry piers closer than
     // the bus stop needed for the next leg. Reserve part of the candidate
@@ -1055,10 +1099,148 @@
       shapeIds: legs.filter(leg => leg.shapeId).map(leg => leg.shapeId)
     };
   }
+  function makeMultiTransitRoute(segments, alightStop, catalog, routeCatalog, requestedAt, mode) {
+    if (!Array.isArray(segments) || segments.length < 3) return null;
+    const entries = [];
+    let transferWalkKm = 0;
+    let tightestConnection = Infinity;
+    for (let index = 0; index < segments.length; index++) {
+      const segment = segments[index];
+      const ref = segment.ref;
+      const route = routeCatalog.get(ref.route_id);
+      const serviceMode = routeMode(route);
+      if (!serviceMode) return null;
+      const boardStop = ref.boardStop || getStopById(catalog, ref.stop_id);
+      const boardIndex = tripStopIndex(segment.times, ref.stop_id || boardStop && boardStop.id, ref.stop_sequence);
+      const toStop = index + 1 < segments.length
+        ? getStopById(catalog, segments[index + 1].ref.transferStop && segments[index + 1].ref.transferStop.id)
+        : alightStop;
+      if (!boardStop || !toStop || boardIndex < 0) return null;
+      const alightIndex = index + 1 < segments.length
+        ? tripStopIndex(segment.times, toStop.id, segments[index + 1].ref.transferSequence)
+        : segment.times.findIndex((time, timeIndex) => timeIndex > boardIndex && time.stop_id === toStop.id);
+      if (alightIndex <= boardIndex) return null;
+      const boardTime = scheduledTime(ref.serviceDate, segment.times[boardIndex], 'departure_time');
+      const alightTime = scheduledTime(ref.serviceDate, segment.times[alightIndex], 'arrival_time');
+      if (!Number.isFinite(boardTime) || !Number.isFinite(alightTime) || alightTime < boardTime) return null;
+      const transferWalk = index + 1 < segments.length
+        ? estimatedWalkKm(toStop, segments[index + 1].ref.boardStop)
+        : 0;
+      if (index + 1 < segments.length) {
+        const next = segments[index + 1].ref;
+        const nextBoardTime = scheduledTime(next.serviceDate, next, 'departure_time');
+        const walkMinutes = minutesForWalk(transferWalk);
+        const connectionWait = (nextBoardTime - alightTime) / 60000 - walkMinutes;
+        if (!Number.isFinite(connectionWait) || connectionWait < 0) return null;
+        tightestConnection = Math.min(tightestConnection, connectionWait);
+        transferWalkKm += transferWalk;
+      }
+      entries.push({segment, ref, route, serviceMode, boardStop, boardIndex, toStop, alightIndex,
+        boardTime, alightTime, transferWalk});
+    }
+    const first = entries[0];
+    const last = entries[entries.length - 1];
+    const originAccessKm = Number(first.boardStop.walkKm || 0) + Number(first.boardStop.cycleKm || 0);
+    const originAccessMode = first.boardStop.accessMode || 'walk';
+    const originAccessMinutes = accessDurationMinutes(originAccessKm, originAccessMode);
+    const destinationAccessKm = Number(alightStop.walkKm || 0) + Number(alightStop.cycleKm || 0);
+    const destinationAccessMode = alightStop.accessMode || 'walk';
+    const destinationAccessMinutes = accessDurationMinutes(destinationAccessKm, destinationAccessMode);
+    const departureAt = mode === 'depart' ? requestedAt : first.boardTime - originAccessMinutes * 60000;
+    const destinationArrival = last.alightTime + destinationAccessMinutes * 60000;
+    if (mode === 'depart' && first.boardTime < requestedAt + originAccessMinutes * 60000) return null;
+    if (mode === 'arrive' && destinationArrival > requestedAt) return null;
+
+    const vehicleStatuses = entries.map(entry => tripVehicleStatus(entry.segment.info, entry.serviceMode));
+    const vehicleStatus = vehicleStatuses.includes('unavailable') ? 'unavailable'
+      : vehicleStatuses.includes('uncertain') ? 'uncertain' : 'compatible';
+    if ((profile() === 'bike' || profile() === 'ebike' || profile() === 'folding' || profile() === 'scooter') && vehicleStatus === 'unavailable') return null;
+    const accessible = entries.every(entry => recordAccessible(entry.segment.info, entry.boardStop, entry.toStop));
+    const originWalkKm = originAccessMode === 'walk' ? originAccessKm : 0;
+    const destinationWalkKm = destinationAccessMode === 'walk' ? destinationAccessKm : 0;
+    const cycleKm = (originAccessMode === 'cycle' ? originAccessKm : 0) +
+      (destinationAccessMode === 'cycle' ? destinationAccessKm : 0);
+    const walkKm = originWalkKm + transferWalkKm + destinationWalkKm;
+    const legs = [];
+    let cursor = departureAt;
+    if (originAccessMinutes > 0) {
+      legs.push({mode: originAccessMode, title: (originAccessMode === 'cycle' ? 'Cycle to ' : 'Walk to ') + first.boardStop.name,
+        detail: Math.round(originAccessKm * 1000) + ' m estimated; mapped routes appear on the map when available.',
+        startAt: cursor, endAt: cursor + originAccessMinutes * 60000, distanceKm: originAccessKm,
+        from: state.places.origin, to: first.boardStop});
+      cursor += originAccessMinutes * 60000;
+    }
+    entries.forEach((entry, index) => {
+      if (entry.boardTime > cursor + 2 * 60000) {
+        legs.push({mode: 'wait', title: 'Wait at ' + entry.boardStop.name,
+          detail: 'Scheduled departure ' + clockAt(new Date(entry.boardTime)) + '.',
+          startAt: cursor, endAt: entry.boardTime});
+      }
+      const colors = routeColors(entry.route);
+      const routeName = entry.route.route_short_name || entry.ref.route_id;
+      const serviceName = entry.ref.stop_headsign || entry.ref.trip_headsign || 'your destination';
+      legs.push({mode: entry.serviceMode, title: 'Take ' + modeLabel(entry.serviceMode) + ' ' + routeName + ' toward ' + serviceName,
+        detail: 'Board ' + entry.boardStop.name + '; alight at ' + entry.toStop.name + ' after ' + (entry.alightIndex - entry.boardIndex) + ' stops.',
+        startAt: entry.boardTime, endAt: entry.alightTime, from: entry.boardStop, to: entry.toStop,
+        routeCode: routeName, headsign: serviceName, routeColor: colors.background,
+        stopCount: entry.alightIndex - entry.boardIndex, shapeId: entry.ref.shape_id || entry.segment.info.shape_id || '',
+        tripId: entry.ref.trip_id,
+        stopPath: entry.segment.times.slice(entry.boardIndex, entry.alightIndex + 1)
+          .map(time => getStopById(catalog, time.stop_id)).filter(Boolean)});
+      cursor = entry.alightTime;
+      if (index + 1 < entries.length) {
+        const next = entries[index + 1];
+        const walkMinutes = minutesForWalk(entry.transferWalk);
+        if (walkMinutes > 0) {
+          legs.push({mode: 'walk', title: 'Walk to your next service',
+            detail: Math.round(entry.transferWalk * 1000) + ' m estimated transfer walk.',
+            startAt: cursor, endAt: cursor + walkMinutes * 60000, distanceKm: entry.transferWalk,
+            from: entry.toStop, to: next.boardStop});
+        }
+        if (next.boardTime > cursor + (walkMinutes + 2) * 60000) {
+          legs.push({mode: 'wait', title: 'Wait for ' + modeLabel(next.serviceMode) + ' ' + (next.route.route_short_name || next.ref.route_id),
+            detail: 'Scheduled departure ' + clockAt(new Date(next.boardTime)) + '.',
+            startAt: cursor + walkMinutes * 60000, endAt: next.boardTime});
+        }
+        cursor = next.boardTime;
+      }
+    });
+    if (destinationAccessMinutes > 0) {
+      legs.push({mode: destinationAccessMode, title: (destinationAccessMode === 'cycle' ? 'Cycle to ' : 'Walk to ') + state.places.destination.name,
+        detail: Math.round(destinationAccessKm * 1000) + ' m estimated; mapped routes appear on the map when available.',
+        startAt: last.alightTime, endAt: destinationArrival, distanceKm: destinationAccessKm,
+        from: alightStop, to: state.places.destination});
+    }
+    const routeModes = entries.map(entry => entry.serviceMode);
+    const requirements = [...new Set(routeModes.concat(cycleKm > .03 ? ['cycle'] : []))];
+    const tags = [];
+    if (originAccessKm > .04) tags.push([originAccessMode, originAccessMode === 'cycle' ? 'Cycle' : 'Walk']);
+    entries.forEach((entry, index) => {
+      if (index > 0 && entries[index - 1].transferWalk > .04) tags.push(['walk', 'Transfer']);
+      const colors = routeColors(entry.route);
+      tags.push(['transit', modeLabel(entry.serviceMode) + ' ' + (entry.route.route_short_name || entry.ref.route_id), colors.background, colors.text]);
+    });
+    if (destinationAccessKm > .04) tags.push([destinationAccessMode, destinationAccessMode === 'cycle' ? 'Cycle' : 'Walk']);
+    const tripIds = entries.map(entry => entry.ref.trip_id).filter(Boolean);
+    return {
+      id: 'service:' + tripIds.join(':'), source: 'transit',
+      title: routeModes.map(modeLabel).join(' + ') + ' journey',
+      subtitle: first.boardStop.name + ' to ' + alightStop.name,
+      duration: Math.max(1, Math.ceil((destinationArrival - departureAt) / 60000)),
+      departureAt, arrivalAt: destinationArrival, transferCount: segments.length - 1,
+      walkKm, cycleKm, requirements, accessible, vehicleStatus,
+      connectionWait: Number.isFinite(tightestConnection) ? Math.max(0, Math.round(tightestConnection)) : 0,
+      connectionBuffer: connectionBuffer(), tags, legs, firstServiceDate: segments[0].ref.serviceDate,
+      geometry: [state.places.origin, ...entries.flatMap(entry => [entry.boardStop, entry.toStop]), state.places.destination].filter(Boolean),
+      routeIds: entries.map(entry => entry.ref.route_id), tripIds,
+      shapeIds: legs.filter(leg => leg.shapeId).map(leg => leg.shapeId)
+    };
+  }
   async function searchScheduledJourneys(origin, destination, target) {
     const date = $('#travel-time').value.slice(0, 10) || nzDate();
     const hour = Number(($('#travel-time').value.split('T')[1] || '12:00').slice(0, 2));
     const requestedAt = target.getTime();
+    const mode = state.timeMode;
     const active = new Set($$('[data-mode]').filter(input => input.checked).map(input => input.dataset.mode));
     const maxWalk = Number($('#max-walk').value);
     const results = [];
@@ -1080,7 +1262,7 @@
     // Search enough nearby stops to include less-obvious hubs and platforms.
     // Dense destinations need a wider set for matching arrivals; this only
     // enlarges the in-memory match set and adds no schedule requests.
-    const candidateLimit = 40;
+    const candidateLimit = 24;
     const destinationCandidateLimit = 120;
     const starts = stopCandidates(origin, catalog, maxWalk, stepFree, allowCycleAccess, candidateLimit);
     const ends = stopCandidates(destination, catalog, maxWalk, stepFree, allowCycleAccess, destinationCandidateLimit);
@@ -1148,7 +1330,7 @@
       .filter(term => term.length > 3 && !['station', 'terminal', 'bus', 'train', 'ferry'].includes(term));
     // Sample directions within each mode before filling the remaining quota.
     // This preserves direct routes such as NX1 when nearby buses run more often.
-    const firstRefLimits = {train: 16, bus: 72, ferry: 8};
+    const firstRefLimits = {train: 16, bus: 120, ferry: 8};
     const refsPerDirection = 12;
     const sampleDirectionRefs = refs => {
       const count = Math.min(refsPerDirection, refs.length);
@@ -1237,18 +1419,33 @@
     transferPool.sort((a, b) => a.rank - b.rank);
     const transferPairs = [];
     const seenTransfer = new Set();
-    const seenTerminalRoutes = new Set();
-    transferPool.filter(item => item.progress >= .75)
-      .sort((a, b) => b.progress - a.progress || a.rank - b.rank)
-      .forEach(item => {
-        const key = item.record.ref.trip_id + '|' + item.stop.id;
-        const routeKey = item.record.ref.route_id + '|' + item.stop.id;
-        if (!seenTransfer.has(key) && !seenTerminalRoutes.has(routeKey) && transferPairs.length < 6) {
-          seenTransfer.add(key);
-          seenTerminalRoutes.add(routeKey);
-          transferPairs.push(item);
+    const terminalGroups = new Map();
+    transferPool.filter(item => item.progress >= .75).forEach(item => {
+      const key = item.record.ref.route_id + '|' + item.stop.id;
+      if (!terminalGroups.has(key)) terminalGroups.set(key, []);
+      terminalGroups.get(key).push(item);
+    });
+    const terminalSamples = [...terminalGroups.values()].map(group => {
+      const byTrip = [...new Map(group.map(item => [item.record.ref.trip_id, item])).values()]
+        .sort((a, b) => state.timeMode === 'arrive' ? b.at - a.at : a.at - b.at);
+      const count = Math.min(state.timeMode === 'arrive' ? 3 : 2, byTrip.length);
+      return Array.from({length: count}, (_, index) => byTrip[
+        count === byTrip.length || count === 1 ? index : Math.round(index * (byTrip.length - 1) / (count - 1))
+      ]);
+    });
+    const terminalPairBudget = state.timeMode === 'arrive' ? 18 : 6;
+    for (let depth = 0; depth < 3 && transferPairs.length < terminalPairBudget; depth++) {
+      terminalSamples.forEach(group => {
+        if (group[depth] && transferPairs.length < terminalPairBudget) {
+          const item = group[depth];
+          const key = item.record.ref.trip_id + '|' + item.stop.id;
+          if (!seenTransfer.has(key)) {
+            seenTransfer.add(key);
+            transferPairs.push(item);
+          }
         }
       });
+    }
     const addTransferPair = item => {
       const key = item.record.ref.trip_id + '|' + item.stop.id;
       if (!seenTransfer.has(key)) {
@@ -1256,7 +1453,7 @@
         transferPairs.push(item);
       }
     };
-    const transferPairLimit = state.timeMode === 'arrive' ? 60 : 12;
+    const transferPairLimit = state.timeMode === 'arrive' ? 36 : 12;
     if (state.timeMode === 'arrive') {
       const midPairsByTrip = new Map();
       transferPool.filter(item => item.progress >= .35 && item.progress <= .7).forEach(item => {
@@ -1279,7 +1476,7 @@
       const transferSeconds = Math.max(0, serviceSeconds(pair.time.arrival_time, pair.time.arrival_time_seconds));
       const start = Math.min(29, Math.floor(transferSeconds / 3600));
       const window = {date: pair.record.ref.serviceDate, start, range: Math.max(1, Math.min(4, 30 - start))};
-      const nearbyBoardingStops = transferBoardingCandidates(pair.stop, transferBoardingStops, maxWalk, transitModes);
+      const nearbyBoardingStops = transferBoardingCandidates(pair.stop, transferBoardingStops, maxWalk, transitModes, 24);
       await Promise.all(nearbyBoardingStops.map(async ({stop, walkKm}) => {
         const cacheKey = [stop.id, window.date, window.start, window.range].join('|');
         let request = transferDepartureRequests.get(cacheKey);
@@ -1309,7 +1506,7 @@
     }));
     const secondUnique = new Map();
     secondCandidates.forEach(candidate => {
-      const key = candidate.ref.trip_id + '|' + candidate.ref.stop_id + '|' + candidate.pair.record.ref.trip_id;
+      const key = candidate.ref.trip_id + '|' + candidate.ref.stop_id;
       if (!secondUnique.has(key)) secondUnique.set(key, candidate);
     });
     const rankedSecondCandidates = [...secondUnique.values()].map(candidate => {
@@ -1337,8 +1534,12 @@
       const headsign = normalizedSearchText(item.candidate.ref.trip_headsign || item.candidate.ref.stop_headsign || '');
       const routeDirection = routeId + '|' + (headsign || 'direction-unknown');
       if (!secondRefsByRouteDirection.has(routeDirection)) secondRefsByRouteDirection.set(routeDirection, []);
-      const directionRefs = secondRefsByRouteDirection.get(routeDirection);
-      if (directionRefs.length < 12) directionRefs.push(item.candidate);
+      secondRefsByRouteDirection.get(routeDirection).push(item.candidate);
+    });
+    secondRefsByRouteDirection.forEach(directionRefs => {
+      directionRefs.sort((a, b) => compareFirstDeparture(a.ref, b.ref));
+      const sampled = sampleDirectionRefs(directionRefs);
+      directionRefs.splice(0, directionRefs.length, ...sampled);
     });
     const secondRefs = [];
     for (let depth = 0; depth < 12; depth++) {
@@ -1346,6 +1547,7 @@
         if (directionRefs[depth]) secondRefs.push(directionRefs[depth]);
       });
     }
+    const secondJourneyRecords = [];
     const secondRefBatchSize = 64;
     for (let offset = 0; offset < secondRefs.length; offset += secondRefBatchSize) {
       const batch = secondRefs.slice(offset, offset + secondRefBatchSize);
@@ -1354,6 +1556,8 @@
           const [times, info] = await Promise.all([tripTimes(candidate.ref.trip_id), needInfo ? tripInfo(candidate.ref.trip_id) : Promise.resolve({})]);
           const boardIndex = tripStopIndex(times, candidate.ref.stop_id, candidate.ref.stop_sequence);
           if (boardIndex < 0) return;
+          const path = [candidate.pair.record, {ref: candidate.ref, times, info}];
+          secondJourneyRecords.push({candidate, times, info, boardIndex, path});
           times.slice(boardIndex + 1).forEach(time => {
             const endStop = endById.get(time.stop_id);
             if (!endStop) return;
@@ -1363,6 +1567,196 @@
           });
         } catch {}
       }));
+    }
+    const makeFurtherTransferPairs = (journeyRecords, maxPairs) => {
+      const pool = [];
+      journeyRecords.forEach(journey => {
+        const onwardStops = journey.times.slice(journey.boardIndex + 1, journey.boardIndex + 41);
+        onwardStops.forEach((time, index) => {
+          const stop = getStopById(catalog, time.stop_id);
+          if (!stop || endById.has(stop.id) || stop.locationType !== 0) return;
+          if (distanceKm(origin, stop) < .3) return;
+          const destWalk = Math.min(...ends.map(end => estimatedWalkKm(stop, end)));
+          const at = scheduledTime(journey.path[journey.path.length - 1].ref.serviceDate, time, 'arrival_time');
+          const detour = distanceKm(origin, stop) + distanceKm(stop, destination) - directDistance;
+          const progress = (index + 1) / onwardStops.length;
+          const rank = Math.min(destWalk, 15) * .08 + Math.max(0, detour) * .2 + (1 - progress) * .75;
+          pool.push({record: journey.path[journey.path.length - 1], path: journey.path,
+            stop, time, sequence: time.stop_sequence, destWalk, at, progress, rank});
+        });
+      });
+      pool.sort((a, b) => a.rank - b.rank);
+      const selected = [];
+      const seen = new Set();
+      const add = pair => {
+        const key = pair.record.ref.trip_id + '|' + pair.stop.id;
+        if (seen.has(key) || selected.length >= maxPairs) return;
+        seen.add(key);
+        selected.push(pair);
+      };
+      const terminalGroups = new Map();
+      pool.filter(item => item.progress >= .75).forEach(item => {
+        const key = item.record.ref.route_id + '|' + item.stop.id;
+        if (!terminalGroups.has(key)) terminalGroups.set(key, []);
+        terminalGroups.get(key).push(item);
+      });
+      const terminalSamples = [...terminalGroups.entries()].map(([key, group]) => {
+        const byTrip = [...new Map(group.map(item => [item.record.ref.trip_id, item])).values()]
+          .sort((a, b) => mode === 'arrive' ? b.at - a.at : a.at - b.at);
+        const count = Math.min(4, byTrip.length);
+        const samples = Array.from({length: count}, (_, index) => byTrip[
+          count === byTrip.length ? index : Math.round(index * (byTrip.length - 1) / (count - 1))
+        ]);
+        const sample = byTrip[0];
+        const serviceMode = routeMode(routeCatalog.get(sample.record.ref.route_id));
+        const hubStop = /waitemata|lower albert|britomart|hibiscus coast|albany bus station|constellation|westgate/i
+          .test(sample.stop.name);
+        const majorStop = /station|terminal|interchange|transport cent(?:re|er)|park and ride/i.test(sample.stop.name);
+        const priority = hubStop ? 0 : serviceMode === 'train' ? 1 : majorStop ? 2 : 3;
+        return {key, samples, priority, stopName: sample.stop.name,
+          rank: Math.min(...group.map(item => item.rank))};
+      }).sort((a, b) => a.priority - b.priority || a.rank - b.rank || a.key.localeCompare(b.key));
+      const terminalBudget = Math.min(maxPairs, Math.max(8, Math.ceil(maxPairs * .6)));
+      const strategicGroups = terminalSamples.filter(group => /hibiscus coast/i.test(group.stopName));
+      strategicGroups.forEach(group => group.samples.forEach(sample => { if (selected.length < terminalBudget) add(sample); }));
+      const hubGroups = terminalSamples.filter(group => group.priority === 0 && !/hibiscus coast/i.test(group.stopName));
+      hubGroups.forEach(group => { if (group.samples[0] && selected.length < terminalBudget) add(group.samples[0]); });
+      for (let depth = 1; depth < 4 && selected.length < terminalBudget; depth++) {
+        hubGroups.forEach(group => { if (group.samples[depth] && selected.length < terminalBudget) add(group.samples[depth]); });
+      }
+      const priorityGroups = terminalSamples.filter(group => group.priority === 1 || group.priority === 2);
+      for (let depth = 0; depth < 4 && selected.length < terminalBudget; depth++) {
+        priorityGroups.forEach(group => { if (group.samples[depth] && selected.length < terminalBudget) add(group.samples[depth]); });
+      }
+      for (const group of terminalSamples) {
+        if (selected.length >= terminalBudget) break;
+        if (group.samples[0]) add(group.samples[0]);
+      }
+      if (mode === 'arrive') {
+        const middle = new Map();
+        pool.filter(item => item.progress >= .35 && item.progress <= .7).forEach(item => {
+          const key = item.record.ref.trip_id;
+          const score = Math.abs(item.progress - .55) + item.rank * .01;
+          if (!middle.has(key) || score < middle.get(key).score) middle.set(key, {item, score});
+        });
+        middle.forEach(({item}) => add(item));
+      }
+      pool.forEach(add);
+      return selected;
+    };
+    const loadNextServices = async (pairs, candidateLimit = 12) => {
+      const candidates = [];
+      const departureRequests = new Map();
+      await Promise.all(pairs.map(async pair => {
+        const transferSeconds = Math.max(0, serviceSeconds(pair.time.arrival_time, pair.time.arrival_time_seconds));
+        const start = Math.min(29, Math.floor(transferSeconds / 3600));
+        const window = {date: pair.record.ref.serviceDate, start, range: Math.max(1, Math.min(4, 30 - start))};
+        const nearbyBoardingStops = transferBoardingCandidates(pair.stop, transferBoardingStops, maxWalk, transitModes, candidateLimit);
+        await Promise.all(nearbyBoardingStops.map(async ({stop, walkKm}) => {
+          const cacheKey = [stop.id, window.date, window.start, window.range].join('|');
+          let request = departureRequests.get(cacheKey);
+          if (!request) {
+            request = stopTrips(stop, window);
+            departureRequests.set(cacheKey, request);
+          }
+          try {
+            const departures = await request;
+            departures.forEach(ref => {
+              if (pair.path.some(segment => segment.ref.trip_id === ref.trip_id)) return;
+              const route = routeCatalog.get(ref.route_id);
+              if (!transitModes.has(routeMode(route))) return;
+              const leave = scheduledTime(ref.serviceDate, ref, 'departure_time');
+              const earliest = pair.at + minutesForWalk(walkKm) * 60000;
+              if (leave < earliest) return;
+              if (mode === 'depart' && leave > requestedAt + 10 * 60 * 60000) return;
+              if (mode === 'arrive' && leave > requestedAt) return;
+              candidates.push({ref: Object.assign({}, ref, {transferStop: pair.stop, transferSequence: pair.sequence}), pair});
+            });
+          } catch {}
+        }));
+      }));
+      const unique = new Map();
+      candidates.forEach(candidate => {
+        const key = candidate.ref.trip_id + '|' + candidate.ref.stop_id;
+        if (!unique.has(key)) unique.set(key, candidate);
+      });
+      const ranked = [...unique.values()].map(candidate => {
+        const route = routeCatalog.get(candidate.ref.route_id) || {};
+        const direction = normalizedSearchText([candidate.ref.trip_headsign, candidate.ref.stop_headsign,
+          route.route_long_name, route.route_short_name].filter(Boolean).join(' '));
+        const headsign = normalizedSearchText(candidate.ref.trip_headsign || candidate.ref.stop_headsign || '');
+        return {candidate,
+          towardDestination: destinationTerms.some(term => headsign.includes(' to ' + term)),
+          destinationMatch: destinationTerms.some(term => direction.includes(term)),
+          departure: scheduledTime(candidate.ref.serviceDate, candidate.ref, 'departure_time'),
+          transferRank: Number(candidate.pair.rank) || 0};
+      }).sort((a, b) => Number(b.towardDestination) - Number(a.towardDestination) ||
+        Number(b.destinationMatch) - Number(a.destinationMatch) || a.transferRank - b.transferRank ||
+        (mode === 'arrive' ? b.departure - a.departure : a.departure - b.departure));
+      const byDirection = new Map();
+      ranked.forEach(item => {
+        const routeId = String(item.candidate.ref.route_id || '');
+        const headsign = normalizedSearchText(item.candidate.ref.trip_headsign || item.candidate.ref.stop_headsign || '');
+        const key = routeId + '|' + (headsign || 'direction-unknown');
+        if (!byDirection.has(key)) byDirection.set(key, []);
+        byDirection.get(key).push(item.candidate);
+      });
+      const selected = [];
+      byDirection.forEach(group => {
+        group.sort((a, b) => {
+          const aTime = scheduledTime(a.ref.serviceDate, a.ref, 'departure_time');
+          const bTime = scheduledTime(b.ref.serviceDate, b.ref, 'departure_time');
+          return mode === 'arrive' ? bTime - aTime : aTime - bTime;
+        });
+        const count = Math.min(16, group.length);
+        for (let index = 0; index < count; index++) {
+          const position = count === group.length ? index : Math.round(index * (group.length - 1) / (count - 1));
+          selected.push(group[position]);
+        }
+      });
+      return selected.slice(0, 400);
+    };
+    const loadJourneyRecords = async (candidates, previousPaths) => {
+      const recordsForJourney = [];
+      const batchSize = 48;
+      for (let offset = 0; offset < candidates.length; offset += batchSize) {
+        await Promise.all(candidates.slice(offset, offset + batchSize).map(async (candidate, index) => {
+          try {
+            const [times, info] = await Promise.all([tripTimes(candidate.ref.trip_id), needInfo ? tripInfo(candidate.ref.trip_id) : Promise.resolve({})]);
+            const boardIndex = tripStopIndex(times, candidate.ref.stop_id, candidate.ref.stop_sequence);
+            if (boardIndex < 0) return;
+            const path = candidate.pair.path.concat({ref: candidate.ref, times, info});
+            recordsForJourney.push({candidate, times, info, boardIndex, path});
+          } catch {}
+        }));
+      }
+      return recordsForJourney;
+    };
+    if (secondJourneyRecords.length) {
+      const thirdTransferPairs = makeFurtherTransferPairs(secondJourneyRecords, mode === 'arrive' ? 24 : 16);
+      const thirdCandidates = await loadNextServices(thirdTransferPairs, 12);
+      const thirdJourneyRecords = await loadJourneyRecords(thirdCandidates);
+      thirdJourneyRecords.forEach(journey => {
+        journey.times.slice(journey.boardIndex + 1).forEach(time => {
+          const endStop = endById.get(time.stop_id);
+          if (!endStop) return;
+          const route = makeMultiTransitRoute(journey.path, endStop, catalog, routeCatalog, requestedAt, mode);
+          if (route) results.push(route);
+        });
+      });
+      const fourthTransferPairs = makeFurtherTransferPairs(thirdJourneyRecords, mode === 'arrive' ? 16 : 10);
+      if (fourthTransferPairs.length) {
+        const fourthCandidates = await loadNextServices(fourthTransferPairs, 12);
+        const fourthJourneyRecords = await loadJourneyRecords(fourthCandidates);
+        fourthJourneyRecords.forEach(journey => {
+          journey.times.slice(journey.boardIndex + 1).forEach(time => {
+            const endStop = endById.get(time.stop_id);
+            if (!endStop) return;
+            const route = makeMultiTransitRoute(journey.path, endStop, catalog, routeCatalog, requestedAt, mode);
+            if (route) results.push(route);
+          });
+        });
+      }
     }
     const uniqueRoutes = new Map();
     results.forEach(route => {
