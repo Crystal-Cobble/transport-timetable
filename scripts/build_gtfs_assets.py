@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the compact static GTFS assets used by planner.html."""
 
+import base64
 import csv
 import gzip
 import json
@@ -90,6 +91,32 @@ def build_shapes_asset():
             shutil.copyfileobj(source, packed, length=1024 * 1024)
 
 
+def build_local_file_bundle(manifest):
+    """Build a classic script bundle so file:// webviews can read GTFS without fetch()."""
+    path = OUTPUT / "local-bundle.js"
+    with path.open("w", encoding="utf-8", newline="\n") as target:
+        target.write("window.AT_LOCAL_GTFS_BUNDLE={\"manifest\":")
+        target.write(json.dumps(manifest, ensure_ascii=False, separators=(",", ":")))
+        target.write(",\"tables\":{")
+        for index, name in enumerate(TABLES):
+            if index:
+                target.write(",")
+            target.write(json.dumps(name) + ":")
+            table = (OUTPUT / name).read_text(encoding="utf-8-sig")
+            target.write(json.dumps(table, ensure_ascii=False, separators=(",", ":")))
+        target.write("},\"assets\":{")
+        for index, name in enumerate(("stop-times.bin.gz", "shapes.txt.gz")):
+            if index:
+                target.write(",")
+            target.write(json.dumps(name) + ":\"")
+            with (OUTPUT / name).open("rb") as source:
+                while chunk := source.read(3 * 1024 * 1024):
+                    target.write(base64.b64encode(chunk).decode("ascii"))
+            target.write("\"")
+        target.write("}};\n")
+    print(f"Wrote local-file bundle ({path.stat().st_size:,} bytes).")
+
+
 def main():
     OUTPUT.mkdir(parents=True, exist_ok=True)
     copy_static_tables()
@@ -113,6 +140,7 @@ def main():
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    build_local_file_bundle(manifest)
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
 
 

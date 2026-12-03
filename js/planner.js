@@ -4,6 +4,7 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const STATIC_GTFS_ROOT = new URL('../data/gtfs/static/', document.currentScript && document.currentScript.src || document.baseURI).href;
+  let localGtfsBundlePromise = null;
   const SAVED_KEY = 'at-planner-saved-places-v1';
   const RECENT_KEY = 'at-planner-recent-journeys-v1';
   const PROFILE_KEY = 'at-planner-vehicle-profile-v1';
@@ -329,23 +330,51 @@
     if (!response.ok) throw new Error('Could not load local Auckland Transport data file ' + file + '.');
     return response.text();
   }
+  function loadLocalGtfsBundle() {
+    if (!localGtfsBundlePromise) {
+      localGtfsBundlePromise = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = new URL('local-bundle.js', STATIC_GTFS_ROOT).href;
+        script.onload = () => window.AT_LOCAL_GTFS_BUNDLE
+          ? resolve(window.AT_LOCAL_GTFS_BUNDLE)
+          : reject(new Error('The local GTFS bundle did not initialize.'));
+        script.onerror = () => reject(new Error('Could not load data/gtfs/static/local-bundle.js.'));
+        document.head.append(script);
+      }).catch(error => {
+        localGtfsBundlePromise = null;
+        throw error;
+      });
+    }
+    return localGtfsBundlePromise;
+  }
   function localGtfsLoadMessage(error) {
     if (window.location.protocol === 'file:') {
-      return 'Your browser cannot read the local timetable from a file:// page. Open this planner through a local web server so it can access data/gtfs/static/ (for example, run “python -m http.server 8000” in the project folder, then open http://localhost:8000/planner.html).';
+      return 'The local timetable bundle could not be loaded. Keep data/gtfs/static/local-bundle.js with the planner and preserve the project folders when opening it as a file.' +
+        (error && error.message ? ' (' + error.message + ')' : '');
     }
     const detail = error && error.message ? ' (' + error.message + ')' : '';
     return 'The local Auckland Transport timetable could not be loaded. Check that data/gtfs/static/ is available beside planner.html.' + detail;
   }
   function loadStaticGtfs() {
     if (!state.staticGtfsPromise) {
-      state.staticGtfsPromise = Promise.all([
-        fetchStaticText('manifest.json').then(JSON.parse),
-        fetchStaticText('stops.txt').then(parseCsv),
-        fetchStaticText('routes.txt').then(parseCsv),
-        fetchStaticText('trips.txt').then(parseCsv),
-        fetchStaticText('calendar.txt').then(parseCsv),
-        fetchStaticText('calendar_dates.txt').then(parseCsv)
-      ]).then(([manifest, stopRows, routeRows, tripRows, calendarRows, exceptionRows]) => {
+      const loadedTables = window.location.protocol === 'file:'
+        ? loadLocalGtfsBundle().then(bundle => {
+          const loaded = [bundle.manifest,
+            parseCsv(bundle.tables['stops.txt']), parseCsv(bundle.tables['routes.txt']),
+            parseCsv(bundle.tables['trips.txt']), parseCsv(bundle.tables['calendar.txt']),
+            parseCsv(bundle.tables['calendar_dates.txt'])];
+          bundle.tables = {};
+          return loaded;
+        })
+        : Promise.all([
+          fetchStaticText('manifest.json').then(JSON.parse),
+          fetchStaticText('stops.txt').then(parseCsv),
+          fetchStaticText('routes.txt').then(parseCsv),
+          fetchStaticText('trips.txt').then(parseCsv),
+          fetchStaticText('calendar.txt').then(parseCsv),
+          fetchStaticText('calendar_dates.txt').then(parseCsv)
+        ]);
+      state.staticGtfsPromise = loadedTables.then(([manifest, stopRows, routeRows, tripRows, calendarRows, exceptionRows]) => {
         if (Number(manifest.schemaVersion) !== 1) throw new Error('The local GTFS index version is not supported.');
         if (stopRows.length !== Number(manifest.stopCount) || tripRows.length !== Number(manifest.tripCount)) {
           throw new Error('The local GTFS tables do not match their index. Rebuild the local GTFS assets.');
@@ -424,9 +453,28 @@
   }
   async function decompressStaticGzip(file) {
     if (typeof DecompressionStream === 'undefined') throw new Error('This browser cannot open the compressed local GTFS data. Use an up-to-date browser.');
-    const response = await fetch(STATIC_GTFS_ROOT + file, {headers: {Accept: 'application/octet-stream'}});
-    if (!response.ok) throw new Error('Could not load local Auckland Transport data file ' + file + '.');
-    return new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+    let response, bundledAsset = null;
+    if (window.location.protocol === 'file:') {
+      const bundle = await loadLocalGtfsBundle();
+      const encoded = bundle.assets[file];
+      if (!encoded) throw new Error('The local GTFS bundle is missing ' + file + '.');
+      const binary = atob(encoded), bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+      response = new Response(bytes);
+      bundledAsset = bundle;
+    } else {
+      response = await fetch(STATIC_GTFS_ROOT + file, {headers: {Accept: 'application/octet-stream'}});
+      if (!response.ok) throw new Error('Could not load local Auckland Transport data file ' + file + '.');
+    }
+    const buffer = await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+    if (bundledAsset) {
+      delete bundledAsset.assets[file];
+      if (!Object.keys(bundledAsset.assets).length) {
+        window.AT_LOCAL_GTFS_BUNDLE = null;
+        localGtfsBundlePromise = null;
+      }
+    }
+    return buffer;
   }
   function loadScheduleIndex() {
     if (!state.scheduleIndexPromise) {
