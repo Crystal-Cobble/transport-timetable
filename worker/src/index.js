@@ -30,6 +30,21 @@ function gtfsKeys(env) {
     .filter((key, index, keys) => key && keys.indexOf(key) === index);
 }
 
+async function isUnusableGtfsResponse(response) {
+  if ([401, 403, 429].includes(response.status)) return true;
+  if (!response.ok) return false;
+  let body;
+  try {
+    body = await response.clone().json();
+  } catch {
+    return true;
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body.errors) && body.errors.length > 0 ||
+      !Object.prototype.hasOwnProperty.call(body, 'data')) return true;
+  const data = body.data;
+  return !Array.isArray(data) && (!data || typeof data !== 'object' || !Object.keys(data).length);
+}
+
 function originAllowed(origin) {
   return !origin
     || origin === GITHUB_PAGES_ORIGIN
@@ -72,7 +87,7 @@ function routeFor(pathname, env) {
     return {origin: AT_ORIGIN, path: pathname, key: env.AT_TIMETABLE_KEY, accept: 'application/json', forwardQuery: true, cacheSeconds: 300};
   }
   if (GTFS_PATHS.some(pattern => pattern.test(pathname))) {
-    return {origin: AT_ORIGIN, path: pathname, keys: gtfsKeys(env), accept: 'application/json', forwardQuery: true};
+    return {origin: AT_ORIGIN, path: pathname, keys: gtfsKeys(env), accept: 'application/json', forwardQuery: true, gtfsPayload: true};
   }
   if (REALTIME_PATH.test(pathname)) {
     return {origin: AT_ORIGIN, path: pathname, key: env.AT_REALTIME_KEY, accept: 'application/json', forwardQuery: true};
@@ -120,7 +135,7 @@ export default {
     const cached = await cache.match(cacheKey);
     if (cached) return addCors(cached, origin, 'HIT');
 
-    let upstream;
+    let upstream, invalidGtfsPayload = false;
     const keys = route.keys || (route.key ? [route.key] : [null]);
     for (let index = 0; index < keys.length; index++) {
       try {
@@ -133,12 +148,16 @@ export default {
       } catch {
         return jsonResponse({error: 'Auckland Transport is temporarily unreachable'}, 502, origin);
       }
-      const retryWithNextKey = [401, 403, 429].includes(upstream.status) && index < keys.length - 1;
+      const keyRejected = route.gtfsPayload
+        ? invalidGtfsPayload = await isUnusableGtfsResponse(upstream)
+        : [401, 403, 429].includes(upstream.status);
+      const retryWithNextKey = keyRejected && index < keys.length - 1;
       if (!retryWithNextKey) break;
       try { await upstream.body?.cancel(); } catch {}
     }
 
     if (!upstream.ok) return jsonResponse({error: 'Auckland Transport request failed', status: upstream.status}, upstream.status, origin);
+    if (invalidGtfsPayload) return jsonResponse({error: 'Auckland Transport returned no usable GTFS data'}, 502, origin);
     const headers = new Headers(upstream.headers);
     headers.delete('Set-Cookie');
     headers.set('Cache-Control', `public, max-age=${route.cacheSeconds || cacheSeconds(url.pathname)}`);

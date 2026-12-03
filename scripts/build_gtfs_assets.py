@@ -7,6 +7,7 @@ import gzip
 import json
 import shutil
 import struct
+from collections import defaultdict
 from pathlib import Path
 
 
@@ -117,6 +118,71 @@ def build_local_file_bundle(manifest):
     print(f"Wrote local-file bundle ({path.stat().st_size:,} bytes).")
 
 
+def write_js_globals(path, values):
+    with path.open("w", encoding="utf-8", newline="\n") as target:
+        for name, value in values:
+            target.write(f"window.{name}=")
+            json.dump(value, target, ensure_ascii=False, separators=(",", ":"))
+            target.write(";\n")
+
+
+def build_live_route_assets():
+    """Refresh the live map's route labels, stop links, and polylines from this feed."""
+    route_catalog = list(rows(SOURCE / "routes.txt"))
+    route_for_trip = {}
+    shapes_by_route = defaultdict(set)
+    for trip in rows(SOURCE / "trips.txt"):
+        route_id = trip.get("route_id", "")
+        trip_id = trip.get("trip_id", "")
+        shape_id = trip.get("shape_id", "")
+        if route_id and trip_id:
+            route_for_trip[trip_id] = route_id
+        if route_id and shape_id:
+            shapes_by_route[route_id].add(shape_id)
+
+    stops_by_route = defaultdict(set)
+    for stop_time in rows(SOURCE / "stop_times.txt"):
+        route_id = route_for_trip.get(stop_time.get("trip_id", ""))
+        stop_id = stop_time.get("stop_id", "")
+        if route_id and stop_id:
+            stops_by_route[route_id].add(stop_id)
+
+    needed_shapes = set().union(*shapes_by_route.values()) if shapes_by_route else set()
+    points_by_shape = defaultdict(list)
+    with (SOURCE / "shapes.txt").open("r", encoding="utf-8-sig", newline="") as source:
+        for point in csv.DictReader(source):
+            shape_id = point.get("shape_id", "")
+            if shape_id not in needed_shapes:
+                continue
+            points_by_shape[shape_id].append((
+                int(point.get("shape_pt_sequence", 0)),
+                float(point["shape_pt_lat"]),
+                float(point["shape_pt_lon"]),
+            ))
+    shapes = {
+        shape_id: [[lat, lon] for _, lat, lon in sorted(points)]
+        for shape_id, points in points_by_shape.items()
+        if len(points) > 1
+    }
+    route_shapes = {
+        route_id: sorted(shape_id for shape_id in shape_ids if shape_id in shapes)
+        for route_id, shape_ids in shapes_by_route.items()
+    }
+    route_stops = {route_id: sorted(stop_ids) for route_id, stop_ids in stops_by_route.items()}
+    route_shapes_path = ROOT / "js" / "beta-route-shapes.js"
+    payload = json.dumps({"ids": route_shapes, "shapes": shapes, "stops": route_stops},
+                         ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    encoded = base64.b64encode(gzip.compress(payload, compresslevel=9, mtime=0)).decode("ascii")
+    with route_shapes_path.open("w", encoding="utf-8", newline="\n") as target:
+        target.write("/* Current-feed route shapes. The payload is inflated only when a map requests it. */\n")
+        target.write("(function(){const encoded='")
+        target.write(encoded)
+        target.write("';window.AT_BETA_ROUTE_SHAPES_READY=(async()=>{if(typeof DecompressionStream==='undefined')throw new Error('This browser cannot unpack route shapes');const binary=atob(encoded),bytes=new Uint8Array(binary.length);for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);const stream=new Response(bytes).body.pipeThrough(new DecompressionStream('gzip'));const data=JSON.parse(await new Response(stream).text());window.AT_BETA_ROUTE_SHAPE_IDS=data.ids;window.AT_BETA_ROUTE_SHAPES=data.shapes;window.AT_BETA_ROUTE_STOP_IDS=data.stops})();})();\n")
+    route_catalog_path = OUTPUT / "routes-catalog.js"
+    write_js_globals(route_catalog_path, (("AT_LOCAL_GTFS_ROUTE_CATALOG", route_catalog),))
+    print(f"Wrote live route data ({len(route_catalog)} routes, {len(shapes)} shapes).")
+
+
 def main():
     OUTPUT.mkdir(parents=True, exist_ok=True)
     copy_static_tables()
@@ -141,6 +207,7 @@ def main():
         encoding="utf-8",
     )
     build_local_file_bundle(manifest)
+    build_live_route_assets()
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
 
 
