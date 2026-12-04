@@ -118,6 +118,18 @@ def build_local_file_bundle(manifest):
     print(f"Wrote local-file bundle ({path.stat().st_size:,} bytes).")
 
 
+def build_local_stop_catalog():
+    """Build a small script-loaded stop index for offline/file:// search."""
+    fields = (
+        "stop_id", "stop_code", "stop_name", "location_type",
+        "parent_station", "platform_code", "stop_lat", "stop_lon",
+    )
+    stops = [{field: row.get(field, "") for field in fields} for row in rows(SOURCE / "stops.txt")]
+    path = OUTPUT / "stops-catalog.js"
+    write_js_globals(path, (("AT_LOCAL_GTFS_STOPS", stops),))
+    print(f"Wrote local stop catalog ({len(stops)} stops, {path.stat().st_size:,} bytes).")
+
+
 def write_js_globals(path, values):
     with path.open("w", encoding="utf-8", newline="\n") as target:
         for name, value in values:
@@ -208,6 +220,7 @@ def main():
     )
     build_local_file_bundle(manifest)
     build_live_route_assets()
+    build_local_stop_catalog()
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
 
 
