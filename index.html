@@ -312,11 +312,13 @@ async function refresh(){
   state.refreshing=true;
   try{
     await Promise.all([fetchRealtime(),loadBikeVehicleLabels()]);
-    const [results]=await Promise.all([Promise.all(state.selected.map(stop=>departuresFor(stop,date,Math.max(1,new Date().getHours())).catch(error=>{console.warn(`Departures unavailable for ${stop.name}`,error);return[]}))),loadAlerts(false)]);
+    const hour=new Date().getHours(),previousServiceDate=hour<4?addServiceDays(date,-1):'',loadDate=async(serviceDate,startHour)=>Promise.all(state.selected.map(stop=>departuresFor(stop,serviceDate,startHour).catch(error=>{console.warn(`Departures unavailable for ${stop.name} on ${serviceDate}`,error);return[]})));
+    const [todayResults,previousResults]=await Promise.all([loadDate(date,Math.max(1,hour)),previousServiceDate?loadDate(previousServiceDate,24+hour):Promise.resolve([]),loadAlerts(false)]);
     if(sequence!==state.scheduleSequence)return;
-    const today=results.flat(),future=state.departures.filter(departure=>departure.serviceDate!==date);
+    const today=todayResults.flat(),previous=previousResults.flat(),future=state.departures.filter(departure=>departure.serviceDate>date);
     state.loadedServiceDates.add(date);
-    state.departures=uniqueDepartures([...future,...today]).sort((a,b)=>a.expected-b.expected);
+    if(previousServiceDate)state.loadedServiceDates.add(previousServiceDate);
+    state.departures=uniqueDepartures([...future,...previous,...today]).sort((a,b)=>a.expected-b.expected);
     await transitionBoard();
     $('updated').textContent=`Updated ${new Date().toLocaleTimeString('en-NZ',{hour:'2-digit',minute:'2-digit'})}`
   }catch(error){showNotice('The board could not refresh. The previous departures are still shown.',true)}
