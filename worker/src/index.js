@@ -70,7 +70,7 @@ function jsonResponse(body, status, origin = '') {
 
 function cacheSeconds(pathname) {
   if (pathname.startsWith('/realtime/legacy')) return pathname.endsWith('/servicealerts') ? 60 : 8;
-  if (pathname.includes('/stoptrips')) return 300;
+  if (pathname.includes('/stoptrips')) return 3600;
   return 3600;
 }
 
@@ -117,9 +117,8 @@ export default {
 
     const route = routeFor(url.pathname, env);
     if (!route) return jsonResponse({error: 'Endpoint not allowed'}, 404, origin);
-    if (route.forwardQuery && !route.key && !(route.keys && route.keys.length)) {
-      return jsonResponse({error: 'Worker secret is not configured'}, 503, origin);
-    }
+    const keys = route.keys || (route.key ? [route.key] : [null]);
+    if (route.forwardQuery && !keys.some(Boolean)) return jsonResponse({error: 'Worker secret is not configured'}, 503, origin);
     if (!route.forwardQuery && url.search) return jsonResponse({error: 'Query parameter not allowed'}, 400, origin);
     if (route.forwardQuery) {
       for (const [key, value] of url.searchParams) {
@@ -136,7 +135,6 @@ export default {
     if (cached) return addCors(cached, origin, 'HIT');
 
     let upstream, invalidGtfsPayload = false;
-    const keys = route.keys || (route.key ? [route.key] : [null]);
     for (let index = 0; index < keys.length; index++) {
       try {
         const headers = {
@@ -146,13 +144,16 @@ export default {
         if (keys[index]) headers['Ocp-Apim-Subscription-Key'] = keys[index];
         upstream = await fetch(target, {headers});
       } catch {
+        if (route.gtfsPayload && index < keys.length - 1) continue;
         return jsonResponse({error: 'Auckland Transport is temporarily unreachable'}, 502, origin);
       }
-      const keyRejected = route.gtfsPayload
-        ? invalidGtfsPayload = await isUnusableGtfsResponse(upstream)
+      const retryableError = route.gtfsPayload
+        ? upstream.ok ? await isUnusableGtfsResponse(upstream) : true
         : [401, 403, 429].includes(upstream.status);
-      const retryWithNextKey = keyRejected && index < keys.length - 1;
-      if (!retryWithNextKey) break;
+      if (!(retryableError && index < keys.length - 1)) {
+        invalidGtfsPayload = route.gtfsPayload && upstream.ok && retryableError;
+        break;
+      }
       try { await upstream.body?.cancel(); } catch {}
     }
 

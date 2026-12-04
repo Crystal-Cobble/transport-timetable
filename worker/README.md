@@ -4,23 +4,26 @@ This Cloudflare Worker keeps the Auckland Transport subscription keys out of the
 
 Deployed endpoint: `https://transport-timetable-api.baileylivingstonnz.workers.dev`
 
-The deployed Worker requires these encrypted Cloudflare secrets:
+Required encrypted Cloudflare Worker secrets:
 
 - `AT_GTFS_KEY`
 - `AT_REALTIME_KEY`
 - `AT_TIMETABLE_KEY`
 
-All three pages (`index.html`, `live.html`, and `map.html`) already use this shared Worker, so subscription keys stay out of browser-visible HTML. GTFS requests try configured keys in this order:
+Optional GTFS fallback secrets, attempted in this order after `AT_GTFS_KEY`:
 
-1. `AT_GTFS_KEY`
-2. `AT_GTFS_KEY_SECONDARY`
-3. `AT_GTFS_KEY_BACKUP_PRIMARY`
-4. `AT_GTFS_KEY_BACKUP_SECONDARY`
+1. `AT_GTFS_KEY_SECONDARY`
+2. `AT_GTFS_KEY_BACKUP_PRIMARY`
+3. `AT_GTFS_KEY_BACKUP_SECONDARY`
 
-The Worker advances to the next key when Auckland Transport returns `401`, `403`, or `429`, or returns a successful HTTP status with no usable GTFS `data` payload. Empty `data` arrays remain valid results. The secondary and backup secrets are optional. Set the two backup values as encrypted Worker secrets from the `worker` directory with `npx wrangler secret put AT_GTFS_KEY_BACKUP_PRIMARY` and `npx wrangler secret put AT_GTFS_KEY_BACKUP_SECONDARY`, then deploy with `npx wrangler deploy`.
+GTFS requests advance to the next configured key after any unsuccessful upstream HTTP response or network failure. A successful HTTP response with unusable GTFS data also triggers fallback; empty `data` arrays are valid results. Realtime and train vehicle requests continue using only their own keys.
+
+Store the two new backup values as encrypted Worker secrets from this directory with `npx wrangler secret put AT_GTFS_KEY_BACKUP_PRIMARY` and `npx wrangler secret put AT_GTFS_KEY_BACKUP_SECONDARY`, then deploy with `npx wrangler deploy`. Keep all key values out of this repository, client pages, and Wrangler `vars`.
+
+The `index.html`, `live.html`, and `map.html` pages use this shared Worker. `planner.html` uses the local downloaded GTFS copy first and makes no GTFS API requests.
 
 The `/vehicle-promotions` endpoint proxies AT Mobile's public `BikesOnBus` promotion feed; it requires no additional secret.
 
 The `/serviceinfo/v1/vehicles/byTripId/{tripId}` endpoint proxies AT's assigned-vehicle list for a trip using `AT_TIMETABLE_KEY`. The departure board follows AT's site and counts three carriages per returned vehicle.
 
-Set `apiBase` in `js/beta-api-config.js` to the Worker's HTTPS URL. Never add subscription keys to this repository, client pages, or a Wrangler `vars` section.
+Set `apiBase` in `js/beta-api-config.js` to the Worker's HTTPS URL.
