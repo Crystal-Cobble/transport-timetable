@@ -20,6 +20,8 @@ GTFS requests advance to the next configured key after any unsuccessful upstream
 
 Store the two new backup values as encrypted Worker secrets from this directory with `npx wrangler secret put AT_GTFS_KEY_BACKUP_PRIMARY` and `npx wrangler secret put AT_GTFS_KEY_BACKUP_SECONDARY`, then deploy with `npx wrangler deploy`. Keep all key values out of this repository, client pages, and Wrangler `vars`.
 
+For compatibility, the Worker also recognizes `AT_GTFS_BACKUP_KEY` and `AT_GTFS_SECONDARY_KEY` if backup values were saved under those earlier names.
+
 The `index.html`, `live.html`, and `map.html` pages use this shared Worker. `planner.html` uses the local downloaded GTFS copy first and makes no GTFS API requests.
 
 The `/vehicle-promotions` endpoint proxies AT Mobile's public `BikesOnBus` promotion feed; it requires no additional secret.

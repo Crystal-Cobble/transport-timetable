@@ -25,7 +25,8 @@ const QUERY_KEY = /^(?:filter\[[a-z_]+\]|page\[(?:limit|offset)\]|include_filter
 
 function gtfsKeys(env) {
   return [env.AT_GTFS_KEY, env.AT_GTFS_KEY_SECONDARY,
-    env.AT_GTFS_KEY_BACKUP_PRIMARY, env.AT_GTFS_KEY_BACKUP_SECONDARY]
+    env.AT_GTFS_KEY_BACKUP_PRIMARY, env.AT_GTFS_KEY_BACKUP_SECONDARY,
+    env.AT_GTFS_BACKUP_KEY, env.AT_GTFS_SECONDARY_KEY]
     .map(key => String(key || '').trim())
     .filter((key, index, keys) => key && keys.indexOf(key) === index);
 }
